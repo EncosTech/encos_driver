@@ -321,7 +321,46 @@ TEST(EthercatPayloadTests, ClassicCanAndGloveKeepTheirEightByteLimit) {
     }
 }
 
-TEST(EthercatPayloadTests, KeepsLongMessagesWholeAndInOrderAcrossQueuedPdos) {
+TEST(EthercatPayloadTests, LongFramesFillThePreviousPdoBeforeContinuing) {
+    for (const auto size : {336U, 420U, 896U, 1120U}) {
+        SCOPED_TRACE(size);
+        TestEthercatBaseHandle handle;
+        ASSERT_GT(handle.ConfigureByOutputPdoSizes({size}, size)[0], 0);
+        const auto slots_per_bus = size == 336 || size == 896 ? 8U : 10U;
+
+        auto first = MakeMessage(0, 0x100, 0x11);
+        first.data.frame_flags = encos::kCanFrameFlagFdMask;
+        first.data.len = 54;
+        std::fill_n(first.data.data + 54, sizeof(first.data.data) - 54, 0);
+        auto second = MakeMessage(0, 0x100, 0x22);
+        second.data.frame_flags = encos::kCanFrameFlagFdMask;
+        second.data.len = 64;
+        const auto tail = MakeMessage(0, 0x101, 0x33);
+        handle.Queue(first);
+        handle.Queue(second);
+        handle.Queue(tail);
+
+        TestEthercatBaseHandle::Frame frame;
+        ASSERT_TRUE(handle.NextFrame(frame));
+        const auto* wire = frame[0].data();
+        EXPECT_EQ(wire[7 * 14 + 4], 0x16);
+        EXPECT_EQ(wire[7 * 14 + 5], 64);
+        EXPECT_EQ(wire[(slots_per_bus - 1) * 14 + 5], 64);
+        auto decoded = handle.Decode({wire});
+        ASSERT_EQ(decoded.size(), 1U);
+        EXPECT_EQ(decoded[0].data, first.data);
+
+        ASSERT_TRUE(handle.NextFrame(frame));
+        decoded = handle.Decode({frame[0].data()});
+        ASSERT_EQ(decoded.size(), 2U);
+        EXPECT_EQ(decoded[0].data, second.data);
+        EXPECT_EQ(decoded[1].data.id, tail.data.id);
+        EXPECT_EQ(decoded[1].data.data[0], tail.data.data[0]);
+        EXPECT_FALSE(handle.NextFrame(frame));
+    }
+}
+
+TEST(EthercatPayloadTests, LongFramesUseQueuedSlotsAndRespectSynchronizedBoundaries) {
     TestEthercatBaseHandle handle;
     ASSERT_EQ(handle.ConfigureByOutputPdoSizes({420}, 420), (std::vector<int>{3}));
 
@@ -337,7 +376,8 @@ TEST(EthercatPayloadTests, KeepsLongMessagesWholeAndInOrderAcrossQueuedPdos) {
     auto decoded = handle.Decode({frame[0].data()});
     ASSERT_EQ(decoded.size(), 3U);
     EXPECT_EQ(decoded.back().data.id, 3U);
-    EXPECT_EQ(frame[0].data()[3 * 14 + 5], 0);
+    EXPECT_EQ(frame[0].data()[3 * 14 + 4], 0x16);
+    EXPECT_EQ(frame[0].data()[9 * 14 + 5], 64);
 
     ASSERT_TRUE(handle.NextFrame(frame));
     decoded = handle.Decode({frame[0].data()});
@@ -350,12 +390,30 @@ TEST(EthercatPayloadTests, KeepsLongMessagesWholeAndInOrderAcrossQueuedPdos) {
     ASSERT_EQ(decoded.size(), 1U);
     EXPECT_EQ(decoded[0].data.id, 5U);
     EXPECT_FALSE(handle.NextFrame(frame));
+}
 
-    auto newest = long_message;
-    newest.data.id = 0x101;
-    handle.Queue({long_message, long_message, long_message, newest});
+TEST(EthercatPayloadTests, BacklogPruningKeepsTheNewestCompleteLongFrame) {
+    TestEthercatBaseHandle handle;
+    ASSERT_EQ(handle.ConfigureByOutputPdoSizes({420}, 420), (std::vector<int>{3}));
+    auto older = MakeMessage(0, 0x100, 0x11);
+    older.data.len = 64;
+    older.data.frame_flags = encos::kCanFrameFlagFdMask;
+    auto newest = MakeMessage(0, 0x100, 0x22);
+    newest.data.len = 64;
+    newest.data.frame_flags = encos::kCanFrameFlagFdMask;
+    auto shorter = older;
+    shorter.data.len = 32;
+    handle.Queue({older, older, older, shorter, older, newest});
+
+    TestEthercatBaseHandle::Frame frame;
     ASSERT_TRUE(handle.NextFrame(frame));
-    decoded = handle.Decode({frame[0].data()});
+    EXPECT_EQ(frame[0].data()[4], 0x16);
+    EXPECT_EQ(frame[0].data()[6], 0x22);
+    EXPECT_EQ(frame[0].data()[4 * 14 + 5], 0);
+    EXPECT_TRUE(handle.Decode({frame[0].data()}).empty());
+
+    ASSERT_TRUE(handle.NextFrame(frame));
+    const auto decoded = handle.Decode({frame[0].data()});
     ASSERT_EQ(decoded.size(), 1U);
     EXPECT_EQ(decoded[0].data, newest.data);
     EXPECT_FALSE(handle.NextFrame(frame));
@@ -792,13 +850,13 @@ TEST(EthercatBaseHandleTests, UnifiedBacklogPruningAlsoDiscardsImmediateRequests
     TestEthercatBaseHandle handle;
     handle.ConfigureClassicCan8Bus();
     handle.Queue(MakeMessage(0, 7, 7));
-    for (uint32_t id = 1; id <= 4; ++id) {
+    for (uint32_t id = 1; id <= 5; ++id) {
         handle.QueueSynchronized({MakeMessage(0, id, 0)});
     }
     TestEthercatBaseHandle::Frame frame;
     ASSERT_TRUE(handle.NextFrame(frame));
     const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
-    EXPECT_EQ(packet->motor[0].id, 4U);
+    EXPECT_EQ(packet->motor[0].id, 5U);
     EXPECT_EQ(packet->motor[1].len, 0U);
     EXPECT_FALSE(handle.NextFrame(frame));
 }
@@ -806,18 +864,18 @@ TEST(EthercatBaseHandleTests, UnifiedBacklogPruningAlsoDiscardsImmediateRequests
 TEST(EthercatBaseHandleTests, ImmediateBacklogIsPrunedDuringEnqueueWithoutWaitingForSend) {
     TestEthercatBaseHandle handle;
     handle.ConfigureClassicCan8Bus();
-    for (uint32_t id = 1; id <= 13; ++id) {
+    for (uint32_t id = 1; id <= 16; ++id) {
         handle.Queue(MakeMessage(0, id, 0));
     }
     TestEthercatBaseHandle::Frame frame;
     ASSERT_TRUE(handle.NextFrame(frame));
     const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
-    EXPECT_EQ(packet->motor[0].id, 10U);
-    EXPECT_EQ(packet->motor[1].id, 11U);
-    EXPECT_EQ(packet->motor[2].id, 12U);
+    EXPECT_EQ(packet->motor[0].id, 13U);
+    EXPECT_EQ(packet->motor[1].id, 14U);
+    EXPECT_EQ(packet->motor[2].id, 15U);
     ASSERT_TRUE(handle.NextFrame(frame));
     packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
-    EXPECT_EQ(packet->motor[0].id, 13U);
+    EXPECT_EQ(packet->motor[0].id, 16U);
     EXPECT_EQ(packet->motor[1].len, 0U);
     EXPECT_FALSE(handle.NextFrame(frame));
 }
@@ -825,11 +883,11 @@ TEST(EthercatBaseHandleTests, ImmediateBacklogIsPrunedDuringEnqueueWithoutWaitin
 TEST(EthercatBaseHandleTests, CommitBacklogIsPrunedDuringEnqueueWithoutWaitingForSend) {
     TestEthercatBaseHandle handle;
     handle.ConfigureClassicCan8Bus();
-    for (uint32_t id = 1; id <= 5; ++id) {
+    for (uint32_t id = 1; id <= 6; ++id) {
         handle.QueueSynchronized({MakeMessage(0, id, 0)});
     }
     TestEthercatBaseHandle::Frame frame;
-    for (const uint32_t id : {4U, 5U}) {
+    for (const uint32_t id : {5U, 6U}) {
         ASSERT_TRUE(handle.NextFrame(frame));
         const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
         EXPECT_EQ(packet->motor[0].id, id);
@@ -1003,28 +1061,31 @@ TEST(EthercatBaseHandleTests, HighBacklogKeepsOnlyTheNewestQueuedFrame) {
     handle.QueueSynchronized({MakeMessage(0, 0x601, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x602, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x603, 0)});
+    handle.QueueSynchronized({MakeMessage(0, 0x604, 0)});
 
     TestEthercatBaseHandle::Frame frame;
     ASSERT_TRUE(handle.NextFrame(frame));
     const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
-    EXPECT_EQ(packet->motor[0].id, 0x603U);
+    EXPECT_EQ(packet->motor[0].id, 0x604U);
     EXPECT_FALSE(handle.NextFrame(frame));
 }
 
-TEST(EthercatBaseHandleTests, HighBacklogThresholdAllowsThreeQueuedFrames) {
+TEST(EthercatBaseHandleTests, HighBacklogThresholdAllowsFourQueuedFrames) {
     TestEthercatBaseHandle handle;
     handle.ConfigureClassicCan8Bus();
 
     handle.QueueSynchronized({MakeMessage(0, 0x600, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x601, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x602, 0)});
+    handle.QueueSynchronized({MakeMessage(0, 0x603, 0)});
 
-    for (const uint32_t expected_id : {0x600U, 0x601U, 0x602U}) {
-        TestEthercatBaseHandle::Frame frame;
+    TestEthercatBaseHandle::Frame frame;
+    for (const uint32_t expected_id : {0x600U, 0x601U, 0x602U, 0x603U}) {
         ASSERT_TRUE(handle.NextFrame(frame));
         const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
         EXPECT_EQ(packet->motor[0].id, expected_id);
     }
+    EXPECT_FALSE(handle.NextFrame(frame));
 }
 
 TEST(EthercatBaseHandleTests, SynchronizedBoundariesAreScopedToTheirBus) {

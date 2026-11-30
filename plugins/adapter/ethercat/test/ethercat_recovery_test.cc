@@ -328,6 +328,8 @@ TEST(EthercatRecoveryTests, LongOutageKeepsNormalPdoExchangeAndRecoversAutomatic
     EthercatHandleTestAccess::Check(*handle);
     EthercatHandleTestAccess::Exchange(*handle);
     ASSERT_TRUE(handle->Ok());
+    // 170 条单槽命令中，最后一次裁剪保留第 161 条及其后的命令，共两个 PDO。
+    EXPECT_TRUE(EthercatHandleTestAccess::TakeFrame(*handle));
     EXPECT_TRUE(EthercatHandleTestAccess::TakeFrame(*handle));
     EXPECT_FALSE(EthercatHandleTestAccess::TakeFrame(*handle));
     EXPECT_EQ(simulation.callbacks, 1U);
@@ -435,7 +437,7 @@ TEST(EthercatRecoveryTests, RecoveryUsesExistingBacklogPruningInsteadOfSpecialCl
     EthercatHandleTestAccess::Attach(*handle, simulation);
     simulation.wkc = 0;
     EthercatHandleTestAccess::Degrade(*handle);
-    for (unsigned id = 1; id <= 4; ++id) {
+    for (unsigned id = 1; id <= 5; ++id) {
         encos::MotorMessage command{};
         command.data.id = id;
         command.data.len = 1;

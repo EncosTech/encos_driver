@@ -1112,3 +1112,10 @@
 
 - Linux Ethernet 按指定网卡和源地址校验网关直连路由，修复 VPN 网段重叠时创建适配器失败的问题。
 - NetworkManager 管理的专用网卡在手工断开后仍可激活临时静态连接，并保留禁用自动连接的设备设置。NetworkManager 禁用、休眠或设备状态无法确认时会报告错误。见 [Ethernet 主机网卡配置](../plugins/adapter/ethernet/README.md#主机网卡自动配置)。
+
+### 4.3.3
+
+#### Fix
+
+- SOEM 和 IGH 的 EtherCAT CAN FD 长帧按序填充当前 PDO 的剩余槽位，并在下一周期发送剩余分片。
+- EtherCAT 待发队列高水位提高到 4 个 PDO。裁剪时保留最新 PDO 及其长帧所需的前序分片，移除失去首片的残余分片。

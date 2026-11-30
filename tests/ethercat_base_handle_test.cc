@@ -468,28 +468,31 @@ TEST(EthercatBaseHandleTests, HighBacklogKeepsOnlyTheNewestQueuedFrame) {
     handle.QueueSynchronized({MakeMessage(0, 0x601, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x602, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x603, 0)});
+    handle.QueueSynchronized({MakeMessage(0, 0x604, 0)});
 
     TestEthercatBaseHandle::Frame frame;
     ASSERT_TRUE(handle.NextFrame(frame));
     const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
-    EXPECT_EQ(packet->motor[0].id, 0x603U);
+    EXPECT_EQ(packet->motor[0].id, 0x604U);
     EXPECT_FALSE(handle.NextFrame(frame));
 }
 
-TEST(EthercatBaseHandleTests, HighBacklogThresholdAllowsThreeQueuedFrames) {
+TEST(EthercatBaseHandleTests, HighBacklogThresholdAllowsFourQueuedFrames) {
     TestEthercatBaseHandle handle;
     handle.ConfigureClassicCan8Bus();
 
     handle.QueueSynchronized({MakeMessage(0, 0x600, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x601, 0)});
     handle.QueueSynchronized({MakeMessage(0, 0x602, 0)});
+    handle.QueueSynchronized({MakeMessage(0, 0x603, 0)});
 
-    for (const uint32_t expected_id : {0x600U, 0x601U, 0x602U}) {
-        TestEthercatBaseHandle::Frame frame;
+    TestEthercatBaseHandle::Frame frame;
+    for (const uint32_t expected_id : {0x600U, 0x601U, 0x602U, 0x603U}) {
         ASSERT_TRUE(handle.NextFrame(frame));
         const auto* packet = reinterpret_cast<const EthercatClassicCanMsg8*>(frame[0].data());
         EXPECT_EQ(packet->motor[0].id, expected_id);
     }
+    EXPECT_FALSE(handle.NextFrame(frame));
 }
 
 TEST(EthercatBaseHandleTests, SynchronizedBoundariesAreScopedToTheirBus) {

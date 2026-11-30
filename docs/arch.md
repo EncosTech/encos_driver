@@ -118,7 +118,7 @@ bus_idx = (slave_idx << 16) | (bus_idx_in_slave & 0xFF)
 - `Commit()` 返回只表示 Adapter 已接收该批次，不表示物理链路已经发出，也不表示电机已经执行；
 - EtherCAT 插件仍按自身周期发送，UsbSerial 插件仍按串口发送机制工作。
 
-EtherCAT 在每个 commit 内先利用之前即时消息所在帧的对应 Bus 空槽，已有槽位不会被同 ID 新消息覆盖。随后封闭该 Bus 的批次，保留同一 Bus 上不同同步批次的边界，避免它们被合并进同一底层输出包；不同 Bus 的消息仍可共享空闲 PDO 槽位。软同步不保证所有命令送达：EtherCAT 待发帧超过 3 帧时只保留最新完整帧，详见 [EtherCAT 协议](ethercat_protocol.md)。
+EtherCAT 在每个 commit 内先利用之前即时消息所在帧的对应 Bus 空槽，已有槽位不会被同 ID 新消息覆盖。随后封闭该 Bus 的批次，保留同一 Bus 上不同同步批次的边界，避免它们被合并进同一底层输出包；不同 Bus 的消息仍可共享空闲 PDO 槽位。软同步不保证所有命令送达：EtherCAT 待发帧超过 4 帧时保留最新 PDO 及其所需的前序分片，详见 [EtherCAT 协议](ethercat_protocol.md)。
 
 普通电机响应和 ACK 的主机等待时限为 200ms，固件版本探测保留 100ms；电机内部通信看门狗由 `SetCanTimeout` 单独设置。
 

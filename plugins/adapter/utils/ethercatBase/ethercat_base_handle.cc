@@ -19,7 +19,7 @@ bool CheckedAdd(std::size_t value, std::size_t* total) {
     return true;
 }
 
-constexpr std::size_t kSendQueueHighLoadThreshold = 3;
+constexpr std::size_t kSendQueueHighLoadThreshold = 4;
 constexpr std::size_t kSlotPayloadSize = sizeof(EthercatCanSlot::data);
 constexpr uint8_t kFragmentFlag = 0x10;
 constexpr unsigned kFragmentIndexShift = 5;
@@ -129,8 +129,14 @@ bool InsertMessageIntoPacket(PacketT& packet, uint16_t bus_idx, const MotorMessa
     return false;
 }
 
-bool InsertCanFdMessage(EthercatOutputBuffer& buffer, std::size_t message_size, uint16_t bus_idx,
-                        std::size_t slots_per_bus, const MotorPackMsg& data) {
+bool IsCanFdContinuation(const EthercatCanSlot& slot) {
+    return slot.len != 0 && (slot.frame_flags & kFragmentFlag) != 0 &&
+           (slot.frame_flags >> kFragmentIndexShift) != 0;
+}
+
+std::size_t InsertCanFdSlots(EthercatOutputBuffer& buffer, std::size_t message_size,
+                             uint16_t bus_idx, std::size_t slots_per_bus, const MotorPackMsg& data,
+                             std::size_t first_fragment, std::size_t fragment_count) {
     if (buffer.empty()) {
         buffer.reset(message_size);
     }
@@ -139,26 +145,25 @@ bool InsertCanFdMessage(EthercatOutputBuffer& buffer, std::size_t message_size, 
     auto* target = std::find_if(begin, end, [](const auto& slot) {
         return slot.len == 0;
     });
-    const auto count = SlotsForPayload(data.len);
-    if (count > static_cast<std::size_t>(end - target)) {
-        return false;
-    }
-
-    for (std::size_t i = 0; i < count; ++i) {
+    const auto inserted =
+        std::min(fragment_count - first_fragment, static_cast<std::size_t>(end - target));
+    for (std::size_t i = 0; i < inserted; ++i) {
         auto& slot = target[i];
+        const auto fragment = first_fragment + i;
         WriteSlotId(slot, data.id);
         slot.len = data.len;
         slot.frame_flags = SanitizeCanFrameFlags(data.frame_flags);
-        if (count > 1) {
-            slot.frame_flags |= static_cast<uint8_t>(kFragmentFlag | (i << kFragmentIndexShift));
+        if (fragment_count > 1) {
+            slot.frame_flags |=
+                static_cast<uint8_t>(kFragmentFlag | (fragment << kFragmentIndexShift));
         }
         if (!CanFrameFlagsUseRtr(data.frame_flags)) {
-            const auto offset = i * kSlotPayloadSize;
+            const auto offset = fragment * kSlotPayloadSize;
             std::memcpy(slot.data, data.data + offset,
                         std::min(kSlotPayloadSize, data.len - offset));
         }
     }
-    return true;
+    return inserted;
 }
 
 template <typename PacketT>
@@ -438,10 +443,12 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
             const auto found = bus_generations->find(encoded);
             return found == bus_generations->end() ? std::size_t{0} : found->second;
         }();
-        const auto try_insert = [&config, slave, bus_idx, &msg, can_fd](OutputFrame& frame) {
+        const auto slot_count = can_fd ? SlotsForPayload(msg.data.len) : 1;
+        std::size_t next_slot = 0;
+        const auto try_insert = [&](OutputFrame& frame) -> std::size_t {
             if (can_fd) {
-                return InsertCanFdMessage(frame[slave], config.message_size, bus_idx,
-                                          config.motors_per_bus, msg.data);
+                return InsertCanFdSlots(frame[slave], config.message_size, bus_idx,
+                                        config.motors_per_bus, msg.data, next_slot, slot_count);
             }
             switch (config.format) {
                 case SlaveFormat::ClassicCan2Bus:
@@ -457,6 +464,15 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
                 default:
                     return false;
             }
+        };
+
+        const auto fill_frame = [&](QueuedFrame& queued) {
+            const auto inserted = try_insert(queued.frame);
+            next_slot += inserted;
+            if (inserted != 0 && bus_generations != nullptr) {
+                queued.bus_generations.emplace(encoded, generation);
+            }
+            return inserted != 0;
         };
 
         auto first = send_queue.begin();
@@ -475,38 +491,27 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
                 first = std::prev(last.base());
             }
         }
-        bool inserted = false;
-        for (auto it = first; it != send_queue.end(); ++it) {
+        for (auto it = first; it != send_queue.end() && next_slot < slot_count; ++it) {
             auto& queued = *it;
             const auto found = queued.bus_generations.find(encoded);
             if (bus_generations != nullptr && found != queued.bus_generations.end() &&
                 found->second != generation) {
                 continue;
             }
-            if (try_insert(queued.frame)) {
-                if (bus_generations != nullptr) {
-                    queued.bus_generations.emplace(encoded, generation);
-                }
-                inserted = true;
-                break;
+            fill_frame(queued);
+        }
+
+        if (next_slot < slot_count) {
+            // 每条 CAN FD 帧至多占 8 个槽，剩余分片可放入一份新的 PDO。
+            QueuedFrame queued;
+            queued.frame.resize(slave_count);
+            if (!fill_frame(queued)) {
+                logger_->warn("Failed to Pack message for slave {} bus {}",
+                              static_cast<int>(slave_idx), static_cast<int>(bus_idx));
+                continue;
             }
+            send_queue.push_back(std::move(queued));
         }
-
-        if (inserted) {
-            continue;
-        }
-
-        QueuedFrame queued;
-        queued.frame.resize(slave_count);
-        if (!try_insert(queued.frame)) {
-            logger_->warn("Failed to Pack message for slave {} bus {}", static_cast<int>(slave_idx),
-                          static_cast<int>(bus_idx));
-            continue;
-        }
-        if (bus_generations != nullptr) {
-            queued.bus_generations.emplace(encoded, generation);
-        }
-        send_queue.push_back(std::move(queued));
     }
 }
 
@@ -687,15 +692,48 @@ void EthercatBaseHandle::ResetInputFragments() {
 }
 
 void EthercatBaseHandle::TrimSendQueueLocked() {
-    if (send_frames_.size() > kSendQueueHighLoadThreshold) {
-        const std::size_t discarded_frame_count = send_frames_.size() - 1U;
-        auto newest_frame = std::move(send_frames_.back());
-        send_frames_.clear();
-        send_frames_.push_back(std::move(newest_frame));
-        if (!send_queue_warnings_suppressed_) {
-            logger_->warn("EtherCAT Send Queue high load: discarded {} pending EC frames",
-                          discarded_frame_count);
+    if (send_frames_.size() <= kSendQueueHighLoadThreshold) {
+        return;
+    }
+
+    const auto& newest = send_frames_.back();
+    auto& previous = send_frames_[send_frames_.size() - 2];
+    bool keep_previous = false;
+    for (std::size_t slave = 0; slave < slave_configs_.size(); ++slave) {
+        const auto& config = slave_configs_[slave];
+        if (!UsesCanFdSlots(config.format)) {
+            continue;
         }
+        const auto& newest_buffer = newest.frame[slave];
+        auto& previous_buffer = previous.frame[slave];
+        const auto* newest_slots = reinterpret_cast<const EthercatCanSlot*>(newest_buffer.data());
+        auto* previous_slots = reinterpret_cast<EthercatCanSlot*>(previous_buffer.data());
+        for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
+            const auto offset = bus * config.motors_per_bus;
+            keep_previous |= !newest_buffer.empty() && IsCanFdContinuation(newest_slots[offset]);
+            if (previous_buffer.empty()) {
+                continue;
+            }
+            auto* begin = previous_slots + offset;
+            auto* end = begin + config.motors_per_bus;
+            const auto first_complete = std::find_if_not(begin, end, IsCanFdContinuation);
+            if (first_complete != begin) {
+                // 裁剪掉了这些分片的首片，移除残片并保持剩余槽位连续。
+                auto* empty = std::move(first_complete, end, begin);
+                std::fill(empty, end, EthercatCanSlot{});
+                if (begin->len == 0) {
+                    previous.bus_generations.erase(static_cast<int>((slave << 16) | bus));
+                }
+            }
+        }
+    }
+
+    const auto keep = std::prev(send_frames_.end(), keep_previous ? 2 : 1);
+    const auto discarded_frame_count = std::distance(send_frames_.begin(), keep);
+    send_frames_.erase(send_frames_.begin(), keep);
+    if (!send_queue_warnings_suppressed_) {
+        logger_->warn("EtherCAT Send Queue high load: discarded {} pending EC frames",
+                      discarded_frame_count);
     }
 }
 

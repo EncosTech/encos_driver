@@ -337,7 +337,7 @@ private:
     std::unordered_set<int> CollectPackableBuses(const MotorMessages& messages,
                                                  std::size_t slave_count) const;
 
-    /** @brief 统一队列超过三帧时仅保留最后一帧，即时请求与控制消息均参与裁剪 */
+    /** @brief 统一队列超过高水位时保留最后一帧及其所需的前序分片 */
     void TrimSendQueueLocked();
 
     /** @brief 到达时打包并裁剪；软同步批次完成后递增其涉及总线的代次 */
