@@ -220,7 +220,7 @@ Json ImuStatusJson(const ImuStatus& value) {
     return result;
 }
 Json PmsStatusJson(const PmsStatus& s) {
-    return {{"v48ChannelEnabled", s.v48_channel_enabled},
+    return {{"v48ChannelStop", s.v48_channel_stop},
             {"batterySoc", s.battery_soc},
             {"batteryVoltage", s.battery_voltage},
             {"batteryCurrent", s.battery_current},

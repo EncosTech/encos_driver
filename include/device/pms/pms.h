@@ -21,13 +21,14 @@ class DeviceStatusTestAccess;
 
 /** @brief 电源管理系统状态快照 */
 struct PmsStatus {
-    std::array<bool, 6> v48_channel_enabled; /**< V48 通道 1-6 开关状态 */
-    uint8_t battery_soc;                     /**< 电池 SOC（单位：%） */
-    float battery_voltage;                   /**< 电池电压（单位：V） */
-    float battery_current;                   /**< 电池电流（单位：A） */
-    float v5_current;                        /**< V5 通道电流（单位：A） */
-    std::array<float, 6> v48_currents;       /**< V48 通道 1-6 电流（单位：A） */
-    std::array<float, 2> v19_currents;       /**< V19 通道 1-2 电流（单位：A） */
+    /** V48 通道 1–6 按序排列，true 表示对应通道过流或急停。 */
+    std::array<bool, 6> v48_channel_stop;
+    uint8_t battery_soc;               /**< 电池 SOC（单位：%） */
+    float battery_voltage;             /**< 电池电压（单位：V） */
+    float battery_current;             /**< 电池电流（单位：A） */
+    float v5_current;                  /**< V5 通道电流（单位：A） */
+    std::array<float, 6> v48_currents; /**< V48 通道 1-6 电流（单位：A） */
+    std::array<float, 2> v19_currents; /**< V19 通道 1-2 电流（单位：A） */
 };
 
 /** @brief 可按位组合的 PMS 通道控制命令 */

@@ -1119,3 +1119,13 @@
 
 - SOEM 和 IGH 的 EtherCAT CAN FD 长帧按序填充当前 PDO 的剩余槽位，并在下一周期发送剩余分片。
 - EtherCAT 待发队列高水位提高到 4 个 PDO。裁剪时保留最新 PDO 及其长帧所需的前序分片，移除失去首片的残余分片。
+
+### 4.3.4
+
+#### Breaking Changes
+
+- PMS 的 V48 六路状态按通道 1 至 6 排列，`true` 表示对应通道过流或急停。C++ 的 `PmsStatus::v48_channel_enabled` 更名为 `PmsStatus::v48_channel_stop`，Node.js 的状态查询和回调字段 `v48ChannelEnabled` 更名为 `v48ChannelStop`。
+
+#### Test
+
+- 更新 C++ 和 Node.js 回归测试，校验状态查询和回调中的六路停止标志。

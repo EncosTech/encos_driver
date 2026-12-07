@@ -34,8 +34,8 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
     std::optional<std::array<float, 4>> new_v48_and_v19_currents;
     if (message.id == protocol::kPmsBaseStateId) {
         PmsStatus parsed{};
-        for (size_t channel = 0; channel < parsed.v48_channel_enabled.size(); ++channel) {
-            parsed.v48_channel_enabled[channel] = (message.data[0] & (1u << channel)) != 0;
+        for (size_t channel = 0; channel < parsed.v48_channel_stop.size(); ++channel) {
+            parsed.v48_channel_stop[channel] = (message.data[0] & (1u << channel)) != 0;
         }
         parsed.battery_soc = message.data[1];
         parsed.battery_voltage = ReadU16Le(message.data + 2) * 0.01f;
@@ -65,7 +65,7 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
     {
         platform::LockGuard<platform::Mutex> lock(status_mutex);
         if (new_base_state.has_value()) {
-            current_status.v48_channel_enabled = new_base_state->v48_channel_enabled;
+            current_status.v48_channel_stop = new_base_state->v48_channel_stop;
             current_status.battery_soc = new_base_state->battery_soc;
             current_status.battery_voltage = new_base_state->battery_voltage;
             current_status.battery_current = new_base_state->battery_current;

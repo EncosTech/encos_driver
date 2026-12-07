@@ -3,6 +3,7 @@
 
 #include "test_adapter.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1318,13 +1319,9 @@ TEST(PmsTests, AggregatesCompleteStatusAndCallsBackAfterAllFramesUpdate) {
     const auto status = pms->GetStatus();
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(callback_count.load(), 1);
-    EXPECT_TRUE(callback_status.v48_channel_enabled[0]);
-    EXPECT_TRUE(status->v48_channel_enabled[0]);
-    EXPECT_FALSE(status->v48_channel_enabled[1]);
-    EXPECT_TRUE(status->v48_channel_enabled[2]);
-    EXPECT_FALSE(status->v48_channel_enabled[3]);
-    EXPECT_FALSE(status->v48_channel_enabled[4]);
-    EXPECT_TRUE(status->v48_channel_enabled[5]);
+    const std::array<bool, 6> expected_stop_flags{true, false, true, false, false, true};
+    EXPECT_EQ(callback_status.v48_channel_stop, expected_stop_flags);
+    EXPECT_EQ(status->v48_channel_stop, expected_stop_flags);
     EXPECT_EQ(status->battery_soc, 68);
     EXPECT_FLOAT_EQ(status->battery_voltage, 46.60f);
     EXPECT_FLOAT_EQ(status->battery_current, -12.34f);

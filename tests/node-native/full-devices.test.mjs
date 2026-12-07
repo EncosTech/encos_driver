@@ -192,13 +192,15 @@ test('IMU and PMS preserve full status groups, callback cadence and PMS expiry',
   const pmsEvents = []
   runtime.backend.subscribe('pms.onStatus', { handle: pms }, value => pmsEvents.push(value))
   assert.equal(invoke('pms.getStatus', { handle: pms }), null)
-  adapter.fake.injectRawMessage(0, 0x18f0fff2, [0x15, 80, 0xc0, 0x12, 0x9c, 0xff, 100, 0], 1)
+  adapter.fake.injectRawMessage(0, 0x18f0fff2, [0x35, 80, 0xc0, 0x12, 0x9c, 0xff, 100, 0], 1)
   adapter.fake.injectRawMessage(0, 0x18f1fff2, [100, 0, 200, 0, 44, 1, 144, 1], 1)
   assert.equal(invoke('pms.getStatus', { handle: pms }), null)
   adapter.fake.injectRawMessage(0, 0x18f2fff2, [244, 1, 88, 2, 188, 2, 32, 3], 1)
   await until(() => pmsEvents.length === 1)
   const status = invoke('pms.getStatus', { handle: pms })
-  assert.deepEqual(status.v48ChannelEnabled, [true, false, true, false, true, false])
+  const expectedStopFlags = [true, false, true, false, true, true]
+  assert.deepEqual(status.v48ChannelStop, expectedStopFlags)
+  assert.deepEqual(pmsEvents[0].v48ChannelStop, expectedStopFlags)
   assert.equal(status.batterySoc, 80)
   close(status.batteryVoltage, 48)
   close(status.batteryCurrent, -1)

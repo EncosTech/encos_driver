@@ -52,7 +52,8 @@ export type ImuAngularVelocity = NonNullable<ImuStatus['angularVelocity']>
 export type ImuEulerAngle = NonNullable<ImuStatus['eulerAngle']>
 export type ImuQuaternion = NonNullable<ImuStatus['quaternion']>
 export interface PmsStatus {
-  v48ChannelEnabled: [boolean, boolean, boolean, boolean, boolean, boolean]
+  /** V48 通道 1–6 按序排列，true 表示对应通道过流或急停。 */
+  v48ChannelStop: [boolean, boolean, boolean, boolean, boolean, boolean]
   batterySoc: number; batteryVoltage: number; batteryCurrent: number; v5Current: number
   v48Currents: [number, number, number, number, number, number]
   v19Currents: [number, number]
