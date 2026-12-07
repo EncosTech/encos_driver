@@ -383,10 +383,16 @@ int main(int argc, char** argv) {
     clock_gettime(CLOCK_MONOTONIC, &next_cycle);
     bool packet_sent = false;
     for (int i = 0; i < kDemoCycleCount; ++i) {
-        if (!packet_sent && master.operational) {
-            packet_sent = ec_master_send_packet(&master, &config, slot, &packet);
+        const bool packet_queued = !packet_sent && master.operational &&
+                                   ec_master_send_packet(&master, &config, slot, &packet);
+        const bool cycle_ok = ec_master_cycle(&master);
+        if (packet_queued && !cycle_ok) {
+            ec_master_close(&master);
+            fprintf(stderr,
+                    "Motor command cycle failed; check EtherCAT state and master diagnostics.\n");
+            return 1;
         }
-        (void) ec_master_cycle(&master);
+        packet_sent = packet_sent || packet_queued;
         demo_wait_until_next_cycle(&next_cycle, options.cycle_period_us);
     }
 

@@ -13,6 +13,7 @@ static EcMasterOptions opened_options;
 static int requested_priority;
 static bool deny_fifo;
 static unsigned int opens, closes, cycles, fifo_calls;
+static unsigned int failing_cycle;
 static bool wrong_period;
 
 int __wrap_sched_setscheduler(pid_t pid, int policy, const struct sched_param* param) {
@@ -42,8 +43,8 @@ bool __wrap_ec_master_open_with_configs(EcMaster* master, const char* name,
 }
 bool __wrap_ec_master_cycle(EcMaster* master) {
     ++cycles;
-    master->operational = ready;
-    return ready;
+    master->operational = ready && cycles != failing_cycle;
+    return master->operational;
 }
 bool __wrap_ec_master_send_packet(EcMaster* master, const MotorConfig* config, uint16_t slot,
                                   const MotorPackMsg* packet) {
@@ -100,6 +101,12 @@ int main(void) {
     }
     dc_motor[5] = "0";
     if (demo_main(14, dc_motor) != 0 || fifo_calls != 0 || sent != 3) {
+        return 1;
+    }
+    const unsigned int previous_sends = sent;
+    failing_cycle = 2;
+    if (demo_main(14, dc_motor) != 1 || sent != previous_sends + 1 || opens != closes) {
+        fprintf(stderr, "A failed motor command cycle was not reported.\n");
         return 1;
     }
     const unsigned int previous_opens = opens;
