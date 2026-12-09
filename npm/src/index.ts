@@ -38,6 +38,7 @@ export type {
   AdapterStatistics,
   BusStatistics,
   CanBusStatistics,
+  PinSample,
   CanErrorCounters
 } from './adapter.js'
 

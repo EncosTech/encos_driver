@@ -13,6 +13,7 @@ case "$1" in
         SETCAP_SCRIPT1="${SCRIPT_DIR}/set_ethercat_capabilities.sh"
         SETCAP_SCRIPT2="${SCRIPT_DIR}/set_socketcan_capabilities.sh"
         ETHERNET_CAP_SCRIPT="${SCRIPT_DIR}/set_ethernet_capabilities.sh"
+        PIN_CLOCK_CAP_SCRIPT="${SCRIPT_DIR}/set_pin_clock_capabilities.sh"
         PRIORITY_CAP_SCRIPT="${SCRIPT_DIR}/set_thread_priority_capability.sh"
         
         if [ -f "${SETCAP_SCRIPT1}" ]; then
@@ -38,6 +39,9 @@ case "$1" in
         else
             echo "Warning: Thread priority capability script not found at ${PRIORITY_CAP_SCRIPT}" >&2
             echo "GUI authorization will remain available at runtime." >&2
+        fi
+        if [ -f "${PIN_CLOCK_CAP_SCRIPT}" ]; then
+            "${PIN_CLOCK_CAP_SCRIPT}" "@CPACK_PACKAGING_INSTALL_PREFIX@" --reload-udev || true
         fi
 
         # Refresh dynamic linker cache so newly installed libraries are found

@@ -16,7 +16,7 @@ SYSTEM = {'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1
           'ld-linux-x86-64.so.2', 'ld-linux-aarch64.so.1'}
 SYSTEM_RUNTIME = SYSTEM | {'libsystemd.so.0'}
 PRIVILEGED_HELPERS = {'CanFdBrokerExecutable', 'EthercatFdBrokerExecutable', 'ThreadPriorityHelper',
-                      'EthernetXdpBrokerExecutable'}
+                      'EthernetXdpBrokerExecutable', 'EthernetPinClockExecutable'}
 LIMITS = {'GLIBC': (2, 28), 'GLIBCXX': (3, 4, 25), 'CXXABI': (1, 3, 11), 'LIBSYSTEMD': (239,)}
 
 

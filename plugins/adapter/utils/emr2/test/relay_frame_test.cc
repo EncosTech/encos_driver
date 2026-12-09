@@ -89,6 +89,118 @@ TEST(Emr2Codec, ExactBoundaryAndTooSmallBudget) {
     EXPECT_EQ(options.sequence, 9U);
 }
 
+TEST(Emr2Codec, PinSampleRequestAndReplyMatchWireBytes) {
+    const RelayPinSampleRequest request{1, 2};
+    std::vector<uint8_t> down(16);
+    down[0] = 1;
+    down[8] = 2;
+    RelayRecord record{Message(8), {EncodePinSampleRequest(request)}};
+    EXPECT_EQ(record.extensions.front().type, 3);
+    EXPECT_EQ(record.extensions.front().value, down);
+    EXPECT_EQ(DecodePinSampleRequest(RelayFrameType::RelayToHelper, record), request);
+    EXPECT_FALSE(DecodePinSampleRequest(RelayFrameType::HelperToRelay, record));
+
+    RelayPinSampleReply reply{
+        15, 2, 0, 0x123, {1, 2, 3, 4, 5, 6, 7, 8}, {1, 2, 3, 4, 5, 6}, {13, 14, 15, 16}};
+    std::vector<uint8_t> up{1, 15, 2, 0, 0x23, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    for (uint8_t stamp : {1, 2, 3, 4, 5, 6, 13, 14, 15, 16}) {
+        up.push_back(stamp);
+        up.resize(up.size() + 7);
+    }
+    record.extensions = {EncodePinSampleReply(reply)};
+    EXPECT_EQ(record.extensions.front().type, 3);
+    EXPECT_EQ(record.extensions.front().value, up);
+    auto result = DecodePinSampleReply(RelayFrameType::HelperToRelay, record);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->can_id, 0x123U);
+    EXPECT_EQ(result->bus, 2U);
+    EXPECT_EQ(result->gm_identity, reply.gm_identity);
+    EXPECT_EQ(result->raw_ns, reply.raw_ns);
+    EXPECT_EQ(result->gm_ns, reply.gm_ns);
+    EXPECT_FALSE(DecodePinSampleReply(RelayFrameType::RelayToHelper, record));
+
+    reply.calibration_mask = 0xA;
+    reply.raw_ns[3] = 0xFEDCBA9876543210ULL;
+    reply.gm_ns = {0, 14, 0, 16};
+    record.extensions = {EncodePinSampleReply(reply)};
+    result = DecodePinSampleReply(RelayFrameType::HelperToRelay, record);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->calibration_mask, 0xA);
+    EXPECT_EQ(result->raw_ns[3], reply.raw_ns[3]);
+    EXPECT_EQ(result->gm_ns, reply.gm_ns);
+}
+
+TEST(Emr2Codec, InvalidOrRepeatedPinExtensionPreservesOrdinaryCanRecord) {
+    auto valid = EncodePinSampleReply({});
+    const auto dir = RelayFrameType::HelperToRelay;
+    RelayWireOptions options{RelayProtocol::Emr2, 512};
+    for (const auto offset : {0U, 1U, 2U, 3U, 6U, 64U, 96U}) {
+        auto bad = valid;
+        if (offset == bad.value.size()) {
+            bad.value.pop_back();
+        } else {
+            bad.value[offset] = 0xFF;
+        }
+        std::vector<RelayRecord> records{{Message(8), {bad}}, {Message(8), {valid, valid}}};
+        auto packet = EncodeRelayPackets(dir, records, {}, options).front();
+        const auto result = DecodeRelayPackets(packet);
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result->front().records.size(), 2U);
+        for (const auto& record : result->front().records) {
+            EXPECT_EQ(record.message.data.id, 1U);
+            EXPECT_FALSE(DecodePinSampleReply(dir, record)) << offset;
+        }
+        packet[54] = 0xFF;  // TLV value_len 超过所在记录的边界
+        EXPECT_FALSE(DecodeRelayPackets(packet));
+    }
+}
+
+TEST(Emr2Codec, SplitsSampledRequestAndReplyAtGatewayPayloadBudget) {
+    for (const auto dir : {RelayFrameType::RelayToHelper, RelayFrameType::HelperToRelay}) {
+        bool down = dir == RelayFrameType::RelayToHelper;
+        auto extension = down ? EncodePinSampleRequest({1, 2}) : EncodePinSampleReply({});
+        // 完整包正好 512 字节，下一条普通反馈迫使拆包。
+        std::vector<RelayRecord> records(down ? 23 : 19, {Message(8), {}});
+        records.front().extensions = {extension};
+        records.push_back({Message(8, 2), {}});
+        RelayWireOptions options{RelayProtocol::Emr2, 512};
+        auto packets = EncodeRelayPackets(dir, records, {}, options);
+        ASSERT_EQ(packets.size(), 2U);
+        EXPECT_EQ(packets.front().size(), 512U);
+        std::size_t seen = 0;
+        for (const auto& packet : packets) {
+            auto decoded = DecodeRelayPackets(packet);
+            ASSERT_TRUE(decoded);
+            for (const auto& record : decoded->front().records) {
+                EXPECT_EQ(record.extensions.size(), seen == 0 ? 1U : 0U);
+                ++seen;
+            }
+        }
+        EXPECT_EQ(seen, records.size());
+    }
+}
+
+TEST(Emr2Codec, T2IsReadOnceForEachCompletedSampledPacket) {
+    RelayWireOptions options{RelayProtocol::Emr2, 512};
+    const auto packets =
+        EncodePinSamplePackets(MotorMessages(13, Message(64)), 0, 1, 1, options, []() {
+            static uint64_t time = 100;
+            return ++time;
+        });
+    ASSERT_EQ(packets.size(), 3U);
+    uint64_t previous = 0;
+    for (const auto& packet : packets) {
+        auto frame = DecodeRelayPackets(packet).value().front();
+        const auto request = DecodePinSampleRequest(frame.type, frame.records.front()).value();
+        EXPECT_EQ(request[0], 1U);
+        if (previous)
+            EXPECT_EQ(request[1], previous + 1);
+        previous = request[1];
+        for (const auto& record : frame.records)
+            EXPECT_EQ(DecodePinSampleRequest(frame.type, record), request);
+    }
+}
+
 TEST(Emr2Codec, LegacyModeRejectsLongRecordAndRequiredMetadataBeforeChangingSequence) {
     RelayWireOptions options;
     options.sequence = 17;

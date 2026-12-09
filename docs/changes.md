@@ -1129,3 +1129,36 @@
 #### Test
 
 - 更新 C++ 和 Node.js 回归测试，校验状态查询和回调中的六路停止标志。
+
+### 4.4.0
+
+#### Feature
+
+- Linux Ethernet 支持按物理 CAN 控制记录采集八个端到端时间戳，可通过 C++ `SetPinSampleCallback()` 或 Node.js 原生 `adapter.setPinSampleCallback()` 接收原始时间戳、主时钟换算结果及有效位。emcli Bench 通过回调接收采样。
+- Linux Ethernet 支持通过适配器级 `extend.tsn` 独立启用 PIN 采样和 TAPRIO 门控。门表由 XDP broker 随会话管理，单发送队列网卡使用临时双队列 veth 调度背景流量。见 [Ethernet 门控与 PIN 采样](ethernet_tsn.md) 和 [EMR2 协议](emr2.md)。
+
+#### Fix
+
+- 开启 PIN 采样时，驱动在发送首条 `GW_CAN_SET` 前校验会话内所有网关的 EMR2 支持情况。任意网关未通过校验，所有网关保留原有 CAN 参数。已确认支持 EMR2 的网关仍可返回不含 PIN 扩展的普通反馈。
+- XDP broker 安装门表后核对内核回读。安装或回读失败时，清理本次会话创建且仍由它管理的资源，保留原有配置和其他程序后续的修改。
+
+#### Test
+
+- 增加 EMR2 采样记录编解码、网关能力预检、门表回滚和 PIN 回调生命周期的回归覆盖。
+
+### 4.4.1
+
+#### Fix
+
+- Linux Ethernet 的 PIN 时钟 broker 以调用者身份运行，仅使用 `CAP_NET_ADMIN` 和 `CAP_NET_RAW`。权限不足时，通过一次 Polkit 授权设置 broker 的文件能力并补齐当前 PHC 设备节点的读取位。会话结束后保留该节点的读取权限。
+- PIN 会话自行启动的 `ptp4l` 使用硬件时间戳运行 gPTP 主时钟，并以 `free_running` 模式跳过 PHC 写入。复用已有的系统 `ptp4l` 时，需要调用者能访问它的读写管理套接字。
+- 在 100 Mb/s 的 Intel `igc` 网口上，PIN 采样会话将默认动态 RX 中断合并临时调为固定 20 µs，以减少 T6 到 T7 的尾部延迟。会话退出时恢复仍由本会话管理的配置，保留用户原有的固定设置和后续外部更改。
+
+#### Build / CI
+
+- Linux Driver 安装脚本为 PIN 时钟 broker 设置两项文件能力，并通过 udev 将 PHC 设备节点设为 `0644`。原生 npm 包的权限检查和授权脚本也覆盖 PIN 时钟 broker。
+- Ethernet 插件优先使用可信应用安装目录中随包提供的 PIN 时钟 broker，仍支持 Driver 在系统目录中的独立安装。
+
+#### Test
+
+- 增加 PIN broker 路径与权限、RX 中断合并回读及恢复、Linux 安装包能力和 udev 规则的回归覆盖。

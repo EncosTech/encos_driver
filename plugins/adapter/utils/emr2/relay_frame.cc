@@ -31,16 +31,47 @@ uint32_t Get32(const std::vector<uint8_t>& in, std::size_t offset) {
         value |= static_cast<uint32_t>(in[offset + i]) << (8 * i);
     return value;
 }
+void Put64(std::vector<uint8_t>& out, std::size_t offset, uint64_t value) {
+    Put32(out, offset, static_cast<uint32_t>(value));
+    Put32(out, offset + 4, static_cast<uint32_t>(value >> 32));
+}
+uint64_t Get64(const std::vector<uint8_t>& in, std::size_t offset) {
+    return Get32(in, offset) | (static_cast<uint64_t>(Get32(in, offset + 4)) << 32);
+}
 bool ValidType(RelayFrameType type) {
     return type == RelayFrameType::RelayToHelper || type == RelayFrameType::HelperToRelay;
 }
-bool ValidMessage(const MotorPackMsg& message, RelayProtocol protocol) {
-    const auto flags = message.frame_flags;
-    const bool fd = CanFrameFlagsUseCanFd(flags);
+bool ValidCanIdentity(uint32_t id, uint8_t flags) {
     return !(flags & ~kCanFrameFlagMask) && CanFrameFlagsHaveValidCanFdBits(flags) &&
-           !(fd && CanFrameFlagsUseRtr(flags)) &&
-           message.id <= (CanFrameFlagsUseExtendedId(flags) ? 0x1fffffffU : 0x7ffU) &&
-           message.len <= (fd && protocol == RelayProtocol::Emr2 ? 64U : 8U);
+           !(CanFrameFlagsUseCanFd(flags) && CanFrameFlagsUseRtr(flags)) &&
+           id <= (CanFrameFlagsUseExtendedId(flags) ? 0x1fffffffU : 0x7ffU);
+}
+bool ValidMessage(const MotorPackMsg& message, RelayProtocol protocol) {
+    return ValidCanIdentity(message.id, message.frame_flags) &&
+           message.len <=
+               (CanFrameFlagsUseCanFd(message.frame_flags) && protocol == RelayProtocol::Emr2 ? 64U
+                                                                                              : 8U);
+}
+bool ValidPinReply(const RelayPinSampleReply& reply) {
+    if (reply.bus > 7 || reply.calibration_mask > 15 ||
+        !ValidCanIdentity(reply.can_id, reply.can_flags))
+        return false;
+    for (std::size_t i = 0; i < reply.gm_ns.size(); ++i) {
+        if (!(reply.calibration_mask & (1U << i)) && reply.gm_ns[i] != 0)
+            return false;
+    }
+    return true;
+}
+const std::vector<uint8_t>* PinSampleValue(const RelayRecord& record, std::size_t size) {
+    const std::vector<uint8_t>* result = nullptr;
+    for (const auto& extension : record.extensions) {
+        if (extension.type != kRelayPinSampleType)
+            continue;
+        if (result || extension.value.size() != size)
+            return nullptr;
+        result = &extension.value;
+    }
+    return result;
 }
 bool ValidExtension(const RelayExtension& extension) {
     if (extension.type == 0 || (extension.type & 0x8000U) != 0 ||
@@ -84,6 +115,61 @@ bool DecodeExtensions(const std::vector<uint8_t>& bytes, std::size_t start, std:
 }
 }  // namespace
 
+RelayExtension EncodePinSampleRequest(const RelayPinSampleRequest& request) {
+    RelayExtension ext{kRelayPinSampleType, std::vector<uint8_t>(16)};
+    Put64(ext.value, 0, request[0]);
+    Put64(ext.value, 8, request[1]);
+    return ext;
+}
+std::optional<RelayPinSampleRequest> DecodePinSampleRequest(RelayFrameType direction,
+                                                            const RelayRecord& record) {
+    if (direction != RelayFrameType::RelayToHelper || record.message.bus_idx < 0 ||
+        record.message.bus_idx > 7)
+        return std::nullopt;
+    const auto* bytes = PinSampleValue(record, 16);
+    if (!bytes)
+        return std::nullopt;
+    return RelayPinSampleRequest{Get64(*bytes, 0), Get64(*bytes, 8)};
+}
+RelayExtension EncodePinSampleReply(const RelayPinSampleReply& reply) {
+    if (!ValidPinReply(reply))
+        throw std::invalid_argument("invalid PIN sample reply");
+    RelayExtension ext{kRelayPinSampleType, std::vector<uint8_t>(96)};
+    auto& bytes = ext.value;
+    bytes[0] = 1;
+    bytes[1] = reply.calibration_mask;
+    bytes[2] = reply.bus;
+    bytes[3] = reply.can_flags;
+    Put32(bytes, 4, reply.can_id);
+    std::copy(reply.gm_identity.begin(), reply.gm_identity.end(), bytes.begin() + 8);
+    for (std::size_t i = 0; i < reply.raw_ns.size(); ++i)
+        Put64(bytes, 16 + i * 8, reply.raw_ns[i]);
+    for (std::size_t i = 0; i < reply.gm_ns.size(); ++i)
+        Put64(bytes, 64 + i * 8, reply.gm_ns[i]);
+    return ext;
+}
+std::optional<RelayPinSampleReply> DecodePinSampleReply(RelayFrameType direction,
+                                                        const RelayRecord& record) {
+    if (direction != RelayFrameType::HelperToRelay)
+        return std::nullopt;
+    const auto* bytes = PinSampleValue(record, 96);
+    if (!bytes || (*bytes)[0] != 1)
+        return std::nullopt;
+    RelayPinSampleReply reply;
+    reply.calibration_mask = (*bytes)[1];
+    reply.bus = (*bytes)[2];
+    reply.can_flags = (*bytes)[3];
+    reply.can_id = Get32(*bytes, 4);
+    std::copy_n(bytes->begin() + 8, reply.gm_identity.size(), reply.gm_identity.begin());
+    for (std::size_t i = 0; i < reply.raw_ns.size(); ++i)
+        reply.raw_ns[i] = Get64(*bytes, 16 + i * 8);
+    for (std::size_t i = 0; i < reply.gm_ns.size(); ++i)
+        reply.gm_ns[i] = Get64(*bytes, 64 + i * 8);
+    if (!ValidPinReply(reply))
+        return std::nullopt;
+    return reply;
+}
+
 RelayProtocolMode ParseRelayProtocolMode(const std::string& value) {
     if (value == "auto")
         return RelayProtocolMode::Auto;
@@ -109,10 +195,10 @@ std::vector<std::vector<uint8_t>> EncodeRelayPackets(RelayFrameType type,
     return EncodeRelayPackets(type, records, {}, options);
 }
 
-std::vector<std::vector<uint8_t>> EncodeRelayPackets(RelayFrameType type,
-                                                     const std::vector<RelayRecord>& records,
-                                                     const std::vector<RelayExtension>& extensions,
-                                                     RelayWireOptions& options) {
+static std::vector<std::vector<uint8_t>> EncodeRecordPackets(
+    RelayFrameType type, const std::vector<RelayRecord>& records,
+    const std::vector<RelayExtension>& extensions, RelayWireOptions& options,
+    uint64_t (*sample_clock)()) {
     if (!ValidType(type) || options.max_payload > kMaxPacketSize ||
         (options.protocol != RelayProtocol::Emr1 && options.protocol != RelayProtocol::Emr2))
         throw std::invalid_argument("invalid relay packet options");
@@ -157,14 +243,19 @@ std::vector<std::vector<uint8_t>> EncodeRelayPackets(RelayFrameType type,
     std::size_t offset = 0;
     do {
         std::vector<uint8_t> packet(header_size, 0);
+        std::vector<std::size_t> t2_offsets;
         std::memcpy(packet.data(), emr2 ? "EMR2" : "EMR1", 4);
         packet[4] = static_cast<uint8_t>(type);
         std::size_t count = 0;
         const std::size_t max_count = emr2 ? 65535U : 255U;
         while (offset < encoded_records.size() && count < max_count &&
                encoded_records[offset].size() <= options.max_payload - packet.size()) {
-            const auto& record = encoded_records[offset++];
+            const auto& record = encoded_records[offset];
             packet.insert(packet.end(), record.begin(), record.end());
+            // 采样专用入口只构造一个记录扩展，最后八字节预留给 T2。
+            if (sample_clock && !records[offset].extensions.empty())
+                t2_offsets.push_back(packet.size() - 8);
+            ++offset;
             ++count;
         }
         if (emr2) {
@@ -179,11 +270,41 @@ std::vector<std::vector<uint8_t>> EncodeRelayPackets(RelayFrameType type,
         } else {
             packet[5] = static_cast<uint8_t>(count);
         }
+        if (!t2_offsets.empty()) {
+            const auto t2 = sample_clock();
+            for (const auto pos : t2_offsets)
+                Put64(packet, pos, t2);
+        }
         ++sequence;
         packets.push_back(std::move(packet));
     } while (offset < encoded_records.size());
     options.sequence = sequence;
     return packets;
+}
+
+std::vector<std::vector<uint8_t>> EncodeRelayPackets(RelayFrameType type,
+                                                     const std::vector<RelayRecord>& records,
+                                                     const std::vector<RelayExtension>& extensions,
+                                                     RelayWireOptions& options) {
+    return EncodeRecordPackets(type, records, extensions, options, nullptr);
+}
+
+std::vector<std::vector<uint8_t>> EncodePinSamplePackets(const MotorMessages& messages,
+                                                         std::size_t first, uint32_t every,
+                                                         uint64_t enqueued_ns,
+                                                         RelayWireOptions& options,
+                                                         uint64_t (*now_ns)()) {
+    if (!every || !now_ns || options.protocol != RelayProtocol::Emr2)
+        throw std::invalid_argument("PIN samples require EMR2, a sample interval and a clock");
+    std::vector<RelayRecord> records;
+    records.reserve(messages.size());
+    for (const auto& message : messages) {
+        const auto index = records.size();
+        records.push_back({message, {}});
+        if (index >= first && (index - first) % every == 0)
+            records.back().extensions.push_back(EncodePinSampleRequest({enqueued_ns, 0}));
+    }
+    return EncodeRecordPackets(RelayFrameType::RelayToHelper, records, {}, options, now_ns);
 }
 
 std::optional<std::vector<RelayEnvelope>> DecodeRelayPackets(const std::vector<uint8_t>& bytes) {

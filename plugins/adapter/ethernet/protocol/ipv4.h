@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "device/motor/types.h"
+#include "gateway_payload.h"
 
 namespace encos::ethernet {
 /** @brief Ethernet 链接配置，格式为网卡@IPv4[,UDP端口]。 */
@@ -35,6 +35,7 @@ Endpoint ParseEndpoint(const std::string& text);
 /** @brief 构造带 IPv4/UDP 软件校验和的以太网帧。 */
 std::vector<uint8_t> EncodePacket(const Route& route, const std::vector<uint8_t>& payload);
 /** @brief 校验目的地址、长度和校验和并解码返回的 CAN 记录。 */
-std::optional<MotorMessages> DecodePacket(const Route& route, const uint8_t* data,
-                                          std::size_t size);
+std::optional<MotorMessages> DecodePacket(const Route& route, const uint8_t* data, std::size_t size,
+                                          std::optional<PinReport>* report = nullptr,
+                                          std::vector<ReceivedPinSample>* samples = nullptr);
 }  // namespace encos::ethernet

@@ -16,7 +16,11 @@
 namespace encos {
 
 struct BaseAdapter::Impl {
-    void OnMessage(BaseAdapter& owner, const MotorMessages& messages);
+    void OnMessage(BaseAdapter& owner, const MotorMessages& messages,
+                   const std::function<void(std::size_t)>& after_delivery = {});
+
+    struct PinDispatch;
+    std::shared_ptr<PinDispatch> pin_dispatch;
 
     mutable platform::Mutex statistics_mutex;
     std::optional<AdapterStatistics> statistics;

@@ -55,6 +55,11 @@ if [[ ${dependencies,,} == *igh* || ${dependencies,,} == *ethercat* ]]; then
     exit 1
 fi
 (cd "$prefix" && sha256sum -c share/doc/libencosdriver/PAYLOAD.sha256)
+grep -Fxq 'SUBSYSTEM=="ptp", KERNEL=="ptp[0-9]*", MODE="0644"' "$prefix/lib/udev/rules.d/70-encos-ptp.rules"
+if [[ $format != tgz ]] && command -v getcap >/dev/null; then
+    clock="$prefix/libexec/encos/EthernetPinClockExecutable"
+    [[ $(getcap "$clock") == "$clock cap_net_admin,cap_net_raw=ep" ]]
+fi
 [[ ! -e $prefix/share/doc/libencosdriver/third-party-sources ]]
 [[ -s $prefix/share/doc/libencosdriver/dependency-versions.txt ]]
 [[ -s $prefix/share/doc/libencosdriver/source-sha256sums.txt ]]

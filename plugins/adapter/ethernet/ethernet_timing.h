@@ -111,21 +111,17 @@ inline double ReadSamplePoint(const nlohmann::json& scope, const char* key, doub
  * @param timing 待覆盖的位时序；成员当前取值即默认值
  * @throws std::runtime_error 出现本插件不认识的字段，或字段类型/取值非法
  */
-inline void ApplyGatewayCanTiming(const nlohmann::json& scope, GatewayCanTiming* timing) {
-    if (timing == nullptr) {
-        throw std::invalid_argument("ApplyGatewayCanTiming requires a non-null timing target");
-    }
+inline void from_json(const nlohmann::json& scope, GatewayCanTiming& timing) {
     for (const auto& [key, value] : scope.items()) {
-        if (!IsGatewayTimingField(key) && key != "protocol" && key != "max_payload") {
+        if (!IsGatewayTimingField(key) && key != "protocol" && key != "max_payload" &&
+            key != "tsn") {
             throw std::runtime_error("Ethernet extend field '" + key + "' is not supported");
         }
     }
-    timing->nominal_bps = detail::ReadRate(scope, "bitrate", timing->nominal_bps);
-    timing->data_bps = detail::ReadRate(scope, "dbitrate", timing->data_bps);
-    timing->nominal_sample_point =
-        detail::ReadSamplePoint(scope, "sample_point", timing->nominal_sample_point);
-    timing->data_sample_point =
-        detail::ReadSamplePoint(scope, "dsample_point", timing->data_sample_point);
+    timing = {detail::ReadRate(scope, "bitrate", timing.nominal_bps),
+              detail::ReadRate(scope, "dbitrate", timing.data_bps),
+              detail::ReadSamplePoint(scope, "sample_point", timing.nominal_sample_point),
+              detail::ReadSamplePoint(scope, "dsample_point", timing.data_sample_point)};
 }
 
 /**
@@ -149,7 +145,7 @@ inline GatewayChannelTimings BuildGatewayChannelTimings(
     }
     GatewayChannelTimings timings;
     for (unsigned channel = 0; channel < channel_count; ++channel) {
-        ApplyGatewayCanTiming(extend.Scope(slave, static_cast<int>(channel)), &timings[channel]);
+        extend.Scope(slave, static_cast<int>(channel)).get_to(timings[channel]);
     }
     return timings;
 }

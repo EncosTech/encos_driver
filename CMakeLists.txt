@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 cmake_minimum_required(VERSION 3.18)
-project(encos_driver VERSION 4.3.4)
+project(encos_driver VERSION 4.4.1)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GNUInstallDirs)
@@ -329,8 +329,10 @@ elseif(NOT ENCOS_SKIP_GENERATED_SHA1_CHECK)
 endif()
 
 set(ENCOS_PLATFORM_OS_SOURCE src/platform/os_linux.cc)
+set(ENCOS_BASE_ADAPTER_PLATFORM_SOURCE src/adapter/base_adapter.native.cc)
 if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten")
     set(ENCOS_PLATFORM_OS_SOURCE src/platform/os_emscripten.cc)
+    set(ENCOS_BASE_ADAPTER_PLATFORM_SOURCE src/adapter/base_adapter.emsdk.cc)
 elseif(WIN32)
     set(ENCOS_PLATFORM_OS_SOURCE src/platform/os_windows.cc)
 endif()
@@ -353,6 +355,7 @@ add_library(${ENCOS_DRIVER_BASE_TARGET} ${_encos_base_library_type}
     ${ENCOS_LOG_BACKEND_SOURCES}
     ${ENCOS_PLATFORM_OS_SOURCE}
     src/adapter/base_adapter.cc
+    ${ENCOS_BASE_ADAPTER_PLATFORM_SOURCE}
     src/driver_manager.cc
     src/driver_manager_create.cc
     src/driver_manager_destroy.cc

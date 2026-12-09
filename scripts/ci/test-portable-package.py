@@ -152,6 +152,7 @@ class PackageLayoutTests(unittest.TestCase):
         hooks = (self.root / 'control/postinst').read_text()
         for helper in package.HELPERS:
             self.assertIn(f'bash /usr/lib/encosPlugins/{helper} /usr', hooks)
+        self.assertIn('set_pin_clock_capabilities.sh /usr --reload-udev', hooks)
         manifest = self.prefix / 'share/doc/libencosdriver/PAYLOAD.sha256'
         self.assertIn('lib/encosPlugins/libEthercatIGHPlugin.so', manifest.read_text())
         self.assertIn('lib/encosPlugins/ethernet_xdp.bpf.o', manifest.read_text())

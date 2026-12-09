@@ -12,11 +12,13 @@ import sys
 PLUGINS = {"Can", "Ethercat", "UsbSerial", "Slcan", "Fake", "RelayWs", "EthercatIGH", "Ethernet"}
 LICENSE = "MIT AND GPL-3.0-or-later AND GPL-2.0-only AND LGPL-2.1-only AND LGPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause AND Zlib"
 HELPERS = ("set_socketcan_capabilities.sh", "set_ethercat_capabilities.sh",
-           "set_thread_priority_capability.sh", "set_ethernet_capabilities.sh")
+           "set_thread_priority_capability.sh", "set_ethernet_capabilities.sh",
+           "set_pin_clock_capabilities.sh")
 BASE_FILES = ("include/encos/encos/encos_driver.h", "lib/libencosdriver.so", "lib/libencosdriver_base.so",
               "lib/cmake/encos_driver/encos_driverConfig.cmake",
               "lib/encosPlugins/CanFdBrokerExecutable", "lib/encosPlugins/EthercatFdBrokerExecutable",
-              "lib/encosPlugins/ThreadPriorityHelper")
+              "lib/encosPlugins/ThreadPriorityHelper", "libexec/encos/EthernetPinClockExecutable",
+              "lib/udev/rules.d/70-encos-ptp.rules")
 HEADER = "#!/bin/sh\n# SPDX-FileCopyrightText: 2026 Encos\n# SPDX-License-Identifier: MIT\n"
 
 
@@ -61,8 +63,11 @@ def generate(repo, output):
     files = sorted(p for p in prefix.rglob('*') if p.is_file() and not p.is_symlink() and p != manifest)
     manifest.write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(prefix)}\n' for p in files))
     postinst, postrm = output / 'postinst', output / 'postrm'
-    hooks = ''.join(f'bash /usr/lib/encosPlugins/{helper} /usr || echo "Warning: configure capabilities with {helper}" >&2\n'
-                    for helper in HELPERS)
+    hooks = ''
+    for helper in HELPERS:
+        options = ' --reload-udev' if helper == 'set_pin_clock_capabilities.sh' else ''
+        hooks += (f'bash /usr/lib/encosPlugins/{helper} /usr{options} || '
+                  f'echo "Warning: configure capabilities with {helper}" >&2\n')
     ldconfig = 'if command -v ldconfig >/dev/null 2>&1; then ldconfig; fi\n'
     postinst.write_text(HEADER + hooks + ldconfig)
     postrm.write_text(HEADER + ldconfig)

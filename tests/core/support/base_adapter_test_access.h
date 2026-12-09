@@ -13,6 +13,17 @@ namespace encos {
 
 class BaseAdapterTestAccess {
 public:
+    static void EnablePinSamples(BaseAdapter* adapter) {
+        adapter->EnablePinSampleCallbacks();
+    }
+    static void PublishPinSample(BaseAdapter* adapter, const PinSample& sample) {
+        adapter->PublishPinSample(sample);
+    }
+    static void Deliver(BaseAdapter* adapter, const MotorMessages& messages,
+                        const std::function<void(std::size_t)>& after_delivery) {
+        adapter->OnMessage(messages, after_delivery);
+    }
+
     static std::function<void(const MotorPackMsg&)> MakeDeviceWriter(BaseAdapter* adapter,
                                                                      Bus* bus) {
         return adapter->MakeDeviceWriter(bus);

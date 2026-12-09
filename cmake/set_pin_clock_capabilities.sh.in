@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Encos
+# SPDX-License-Identifier: MIT
+
+set -eu
+prefix=${1:?usage: set_pin_clock_capabilities.sh <install_prefix> [--reload-udev]}
+helper="$prefix/@ENCOS_PLUGIN_INSTALL_LIBDIR@/EthernetPinClockExecutable"
+if [ ! -f "$helper" ]; then
+    helper="$prefix/@CMAKE_INSTALL_LIBEXECDIR@/encos/EthernetPinClockExecutable"
+fi
+setcap cap_net_admin,cap_net_raw+ep "$helper"
+if [ "${2:-}" = --reload-udev ] && command -v udevadm >/dev/null 2>&1 &&
+    udevadm control --reload-rules 2>/dev/null; then
+    udevadm trigger --subsystem-match=ptp --action=change 2>/dev/null || true
+fi

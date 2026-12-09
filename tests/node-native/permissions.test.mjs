@@ -12,6 +12,7 @@ function fixture(options = {}) {
     packageRoot: '/linked package',
     realpath: async path => {
       if (options.missing && path.includes('Executable')) throw new Error('ENOENT');
+      if (options.standaloneClock && path.endsWith('/encosPlugins/EthernetPinClockExecutable')) throw new Error('ENOENT');
       return path.replace('/linked package', '/pnpm store/package');
     },
     execute: async (file, args) => {
@@ -37,17 +38,24 @@ test('Windows never checks files or invokes authorization', async () => {
 test('Linux checks every helper and rechecks actual capabilities after authorization', async () => {
   const {api, calls} = fixture();
   const before = await api.checkPermissions();
-  assert.equal(before.missing.length, 4);
+  assert.equal(before.missing.length, 5);
   assert.deepEqual(before.missing[2].capabilities, ['cap_net_raw','cap_net_admin','cap_bpf']);
+  assert.match(before.missing[3].target, /encosPlugins\/EthernetPinClockExecutable$/);
   assert.equal((await api.requestPermissions()).authorized, true);
   assert.deepEqual(calls.filter(([file]) => file === 'pkexec'), [['pkexec', ['/bin/bash', '/pnpm store/package/scripts/authorize.sh']]]);
   const count = calls.length;
   await api.checkPermissions();
-  assert.equal(calls.length, count + 4);
+  assert.equal(calls.length, count + 5);
+});
+test('Linux checks the standalone PIN clock when it is absent beside the XDP broker', async () => {
+  const {api} = fixture({standaloneClock: true});
+  const {missing} = await api.checkPermissions();
+  assert.match(missing[3].target, /libexec\/encos\/EthernetPinClockExecutable$/);
+  assert.deepEqual(missing[3].capabilities, ['cap_net_raw', 'cap_net_admin']);
 });
 test('missing helpers fail closed', async () => {
   const {api} = fixture({missing: true});
-  assert.equal((await api.checkPermissions()).missing.length, 4);
+  assert.equal((await api.checkPermissions()).missing.length, 5);
 });
 for (const [error, message] of [['ENOENT', /not installed/], [126, /cancelled or denied/], [1, /command failed/]]) {
   test(`authorization failure ${error} is actionable`, async () => {
@@ -63,7 +71,7 @@ test('missing capability inspection tool is actionable', async () => {
 
 test('permitted-only capabilities do not authorize helper execution', async () => {
   const {api} = fixture({capabilities: 'cap_net_raw,cap_net_admin,cap_bpf,cap_sys_nice=p'});
-  assert.equal((await api.checkPermissions()).missing.length, 4);
+  assert.equal((await api.checkPermissions()).missing.length, 5);
 });
 test('reports only missing capabilities for partially authorized helpers', async () => {
   const {api} = fixture({capabilities: 'cap_net_raw,cap_net_admin=ep'});
@@ -86,7 +94,7 @@ test('bundled authorization script resolves spaces and invokes all fixed install
     await mkdir(helpers, {recursive: true});
     const authorize = join(scripts, 'authorize.sh');
     await copyFile(new URL('../../scripts/node/authorize.sh', import.meta.url), authorize);
-    const names = ['set_socketcan_capabilities.sh', 'set_ethercat_capabilities.sh', 'set_ethernet_capabilities.sh', 'set_thread_priority_capability.sh'];
+    const names = ['set_socketcan_capabilities.sh', 'set_ethercat_capabilities.sh', 'set_ethernet_capabilities.sh', 'set_thread_priority_capability.sh', 'set_pin_clock_capabilities.sh'];
     for (const name of names) {
       await writeFile(join(helpers, name), '#!/bin/bash\n# SPDX-FileCopyrightText: 2026 Encos\n# SPDX-License-Identifier: MIT\nprintf "%s\\n" "$0" >> "$1/invoked"\n');
     }

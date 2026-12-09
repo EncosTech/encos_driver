@@ -1,0 +1,3 @@
+# SPDX-FileCopyrightText: 2026 Encos
+# SPDX-License-Identifier: MIT
+SUBSYSTEM=="ptp", KERNEL=="ptp[0-9]*", MODE="0644"

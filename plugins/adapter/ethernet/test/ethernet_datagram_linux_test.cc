@@ -4,14 +4,25 @@
 #include "utils/fdBroker/file_capabilities.h"
 #ifdef __linux__
 #include <arpa/inet.h>
+#include <cstdlib>
+#include <cstring>
 #include <gtest/gtest.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sstream>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
+#include "ethernet/ethernet_tx_queue.h"
+#include "ethernet/protocol/gateway_payload.h"
 #include "ethernet/transport/datagram.h"
+#include "ethernet/transport/linux/pin_rx_coalescing.h"
+#include "ethernet/transport/linux/tsn_clock.h"
+#include "ethernet/transport/linux/xdp.h"
 #include "ethernet/transport/linux/xdp_session.h"
+#include "external/json.hpp"
 namespace encos::ethernet {
 namespace {
 struct LocalSocket {
@@ -21,7 +32,209 @@ struct LocalSocket {
             close(fd);
     }
 };
+
+struct FakeCoalescing {
+    uint32_t rx = 3, tx = 3;
+    bool paired = false, can_set = true;
+    unsigned reads = 0, writes = 0;
+    unsigned first_failed_read = 0, failed_read_count = 0;
+
+    bool operator()(ethtool_coalesce& config) {
+        if (config.cmd == ETHTOOL_GCOALESCE) {
+            ++reads;
+            if (reads >= first_failed_read && reads - first_failed_read < failed_read_count)
+                return false;
+            config.rx_coalesce_usecs = rx;
+            config.tx_coalesce_usecs = tx;
+            return true;
+        }
+        ++writes;
+        if (config.cmd != ETHTOOL_SCOALESCE || !can_set || config.tx_coalesce_usecs != tx)
+            return false;
+        rx = config.rx_coalesce_usecs;
+        if (paired)
+            tx = rx;
+        return true;
+    }
+};
 }  // namespace
+#ifndef ENCOS_STATIC_MODE
+TEST(EthernetXdp, FailedSessionDoesNotSendGatewayHeartbeat) {
+    LocalSocket peer;
+    ASSERT_GE(peer.fd, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(bind(peer.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    socklen_t len = sizeof(address);
+    ASSERT_EQ(getsockname(peer.fd, reinterpret_cast<sockaddr*>(&address), &len), 0);
+    try {
+        XdpTransport transport({"lo", "127.0.0.1", ntohs(address.sin_port)},
+                               "/dev/null/missing-xdp-broker");
+        FAIL() << "Unexpected XDP session";
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        EXPECT_TRUE(message.find("broker") != std::string::npos ||
+                    message.find("EthernetXdpBrokerExecutable") != std::string::npos)
+            << message;
+    }
+    char data[64];
+    EXPECT_EQ(recv(peer.fd, data, sizeof(data), MSG_DONTWAIT), -1);
+    EXPECT_EQ(errno, EAGAIN);
+}
+#endif
+
+TEST(EthernetPinCoalescing, TunesDefaultAndRestoresPairedQueues) {
+    FakeCoalescing iface;
+    iface.paired = true;
+    const auto ioctl = [&](ethtool_coalesce& config) {
+        return iface(config);
+    };
+    tsn::PinRxCoalescing session;
+    ASSERT_EQ(session.Enable(ioctl), tsn::PinRxCoalescing::Result::Applied);
+    EXPECT_EQ(iface.rx, 20U);
+    EXPECT_EQ(iface.tx, 20U);
+    EXPECT_EQ(iface.reads, 2U);
+    EXPECT_TRUE(session.Restore(ioctl));
+    EXPECT_EQ(iface.rx, 3U);
+    EXPECT_EQ(iface.tx, 3U);
+    EXPECT_EQ(iface.reads, 4U);
+    EXPECT_EQ(iface.writes, 2U);
+}
+
+TEST(EthernetPinCoalescing, PreservesFixedAndUnsupportedSettings) {
+    for (auto iface :
+         {FakeCoalescing{50, 100}, FakeCoalescing{3, 70}, FakeCoalescing{3, 3, false, false}}) {
+        const auto original = iface;
+        const auto ioctl = [&](ethtool_coalesce& config) {
+            return iface(config);
+        };
+        tsn::PinRxCoalescing session;
+        EXPECT_EQ(session.Enable(ioctl), tsn::PinRxCoalescing::Result::Skipped);
+        EXPECT_TRUE(session.Restore(ioctl));
+        EXPECT_EQ(iface.rx, original.rx);
+        EXPECT_EQ(iface.tx, original.tx);
+        EXPECT_EQ(iface.writes, original.can_set ? 0U : 1U);
+    }
+}
+
+TEST(EthernetPinCoalescing, PreservesExternalChangesWhileRestoringSessionSetting) {
+    for (const auto new_rx : {20U, 50U}) {
+        FakeCoalescing iface;
+        const auto ioctl = [&](ethtool_coalesce& config) {
+            return iface(config);
+        };
+        tsn::PinRxCoalescing session;
+        ASSERT_EQ(session.Enable(ioctl), tsn::PinRxCoalescing::Result::Applied);
+        iface.rx = new_rx;
+        iface.tx = 100;
+        EXPECT_TRUE(session.Restore(ioctl));
+        EXPECT_EQ(iface.rx, new_rx == 20 ? 3U : new_rx);
+        EXPECT_EQ(iface.tx, 100U);
+    }
+}
+
+TEST(EthernetPinCoalescing, RollsBackFailedReadbackAndRetriesAtClose) {
+    for (const auto failed_reads : {1U, 2U}) {
+        FakeCoalescing iface;
+        iface.first_failed_read = 2;
+        iface.failed_read_count = failed_reads;
+        const auto ioctl = [&](ethtool_coalesce& config) {
+            return iface(config);
+        };
+        tsn::PinRxCoalescing session;
+        EXPECT_EQ(session.Enable(ioctl), tsn::PinRxCoalescing::Result::Unverified);
+        EXPECT_EQ(iface.rx, failed_reads == 1 ? 3U : 20U);
+        EXPECT_TRUE(session.Restore(ioctl));
+        EXPECT_EQ(iface.rx, 3U);
+        EXPECT_EQ(iface.writes, 2U);
+    }
+}
+
+class PinClockSessionTestAccess {
+public:
+    static std::string InstalledHelper(const std::string& bundled) {
+        return PinClockSession::InstalledHelper(bundled);
+    }
+    static std::unique_ptr<PinClockSession> Adopt(int fd, const std::array<uint8_t, 8>& gm) {
+        auto session = std::unique_ptr<PinClockSession>(new PinClockSession());
+        session->fd_ = fd;
+        session->gm_ = gm;
+        return session;
+    }
+};
+
+TEST(EthernetPinClock, PrefersTrustedBundledHelper) {
+    const std::string executable = "/usr/bin/true";
+    struct stat st {};
+    if (lstat(executable.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+        (st.st_mode & 0022))
+        GTEST_SKIP() << "No trusted system test executable";
+    EXPECT_EQ(PinClockSessionTestAccess::InstalledHelper(executable), executable);
+}
+
+TEST(EthernetPinClock, UntrustedBundleUsesTheSameFallbackAsAnAbsentBundle) {
+    std::string expected;
+    try {
+        expected = PinClockSessionTestAccess::InstalledHelper("");
+    } catch (const std::runtime_error&) {}
+    for (const auto* candidate : {"EthernetPinClockExecutable", "/tmp/../usr/bin/true",
+                                  "/tmp/EthernetPinClockExecutable"}) {
+        if (expected.empty()) {
+            EXPECT_THROW(PinClockSessionTestAccess::InstalledHelper(candidate), std::runtime_error);
+        } else {
+            EXPECT_EQ(PinClockSessionTestAccess::InstalledHelper(candidate), expected);
+        }
+    }
+}
+
+TEST(EthernetPinClock, MapsBracketedHostPointsAndPreservesRawSamplesOnDiscontinuity) {
+    int pair[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+    LocalSocket helper{pair[0]};
+    PinSample sample;
+    sample.gm_id[0] = 7;
+    sample.gm_valid = 0x3c;
+    auto clock = PinClockSessionTestAccess::Adopt(pair[1], sample.gm_id);
+    const auto base = MonotonicTimeNs() - 10000000;
+    sample.raw_ns = {base + 100, base + 200, 3, 4, 5, 6, base + 700, base + 800};
+    sample.gm_ns = {0, 0, 13, 14, 15, 16, 0, 0};
+    std::vector<PinSample> replies;
+    auto deliver = [&](const PinSample& s) {
+        replies.push_back(s);
+    };
+    auto anchor = [&](uint64_t mono, uint64_t phc) {
+        const auto data = nlohmann::json{
+            {"state", "anchor"},
+            {"mono_ns", std::to_string(mono)},
+            {"phc_ns", std::to_string(phc)},
+            {"span_ns", 10}}.dump();
+        ASSERT_EQ(send(helper.fd, data.data(), data.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(data.size()));
+        clock->Poll(deliver);
+    };
+    anchor(base, 10000);
+    clock->Submit(sample, deliver);
+    EXPECT_TRUE(replies.empty());
+    anchor(base + 1000, 11000);
+    ASSERT_EQ(replies.size(), 1u);
+    EXPECT_EQ(replies.back().gm_valid, 0xff);
+    EXPECT_EQ(replies.back().raw_ns, sample.raw_ns);
+    EXPECT_EQ(replies.back().gm_ns,
+              (std::array<uint64_t, 8>{10100, 10200, 13, 14, 15, 16, 10700, 10800}));
+    sample.gm_id[0]++;
+    clock->Submit(sample, deliver);
+    ASSERT_EQ(replies.size(), 2u);
+    EXPECT_EQ(replies.back().gm_ns, sample.gm_ns);
+    sample.gm_id[0]--;
+    for (auto i : {0, 1, 6, 7})
+        sample.raw_ns[i] += 1000;
+    clock->Submit(sample, deliver);
+    anchor(base + 2000, 10000000);
+    ASSERT_EQ(replies.size(), 3u);
+    EXPECT_EQ(replies.back().gm_valid, 0x3c);
+    EXPECT_EQ(replies.back().gm_ns, sample.gm_ns);
+}
 TEST(EthernetXdpSession, RejectsInvalidRequestsWithoutCreatingResources) {
     XdpSession session;
     EXPECT_EQ(session.SocketFd(), -1);

@@ -106,8 +106,11 @@ std::vector<uint8_t> EncodePacket(const Route& route, const std::vector<uint8_t>
     Write16(udp + 6, checksum ? checksum : 0xffffU);
     return packet;
 }
-std::optional<MotorMessages> DecodePacket(const Route& route, const uint8_t* data,
-                                          std::size_t size) {
+std::optional<MotorMessages> DecodePacket(const Route& route, const uint8_t* data, std::size_t size,
+                                          std::optional<PinReport>* report,
+                                          std::vector<ReceivedPinSample>* samples) {
+    if (report)
+        report->reset();
     if (!data || size < 42 || !std::equal(route.local_mac.begin(), route.local_mac.end(), data) ||
         !std::equal(route.remote_mac.begin(), route.remote_mac.end(), data + 6) ||
         Read16(data + 12) != 0x0800)
@@ -128,6 +131,6 @@ std::optional<MotorMessages> DecodePacket(const Route& route, const uint8_t* dat
         return std::nullopt;
     if (Read16(udp + 6) != 0 && Finish(Sum(udp, length, Sum(ip + 12, 8) + 17 + length)) != 0)
         return std::nullopt;
-    return DecodePayload(udp + 8, length - 8);
+    return DecodePayload(udp + 8, length - 8, report, samples);
 }
 }  // namespace encos::ethernet

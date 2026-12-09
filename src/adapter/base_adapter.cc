@@ -23,8 +23,6 @@ BaseAdapter::BaseAdapter(const std::string& interface_name, const std::string& l
     impl_->interface_name = interface_name;
 }
 
-BaseAdapter::~BaseAdapter() = default;
-
 void BaseAdapter::InitializeStatistics(const AdapterStatistics& statistics,
                                        std::uint64_t stale_after_ms) {
     platform::LockGuard<platform::Mutex> lock(impl_->statistics_mutex);
@@ -116,13 +114,18 @@ Glove* BaseAdapter::GetGlove(int slave_idx) {
 }
 
 void BaseAdapter::OnMessage(const MotorMessages& messages) {
+    OnMessage(messages, {});
+}
+
+void BaseAdapter::OnMessage(const MotorMessages& messages,
+                            const std::function<void(std::size_t)>& after_delivery) {
     auto& manager = EncosDriverManager::Instance();
     auto operation = manager.TryAcquireAdapterReceive(this);
     if (!operation) {
         return;
     }
     platform::LockGuard<platform::Mutex> lock(impl_->receive_mutex);
-    impl_->OnMessage(*this, messages);
+    impl_->OnMessage(*this, messages, after_delivery);
 }
 
 void BaseAdapter::RelaySendRaw(const MotorMessage& message) {
@@ -349,7 +352,8 @@ std::unordered_map<int, Bus*> BaseAdapter::GetKnownBusesSnapshot() {
     return EncosDriverManager::Instance().GetBuses(this);
 }
 
-void BaseAdapter::Impl::OnMessage(BaseAdapter& owner, const MotorMessages& messages) {
+void BaseAdapter::Impl::OnMessage(BaseAdapter& owner, const MotorMessages& messages,
+                                  const std::function<void(std::size_t)>& after_delivery) {
     std::function<void(const MotorMessages&)> relay_callback;
     {
         platform::LockGuard<platform::Mutex> lock(relay_raw_callback_mutex);
@@ -361,12 +365,15 @@ void BaseAdapter::Impl::OnMessage(BaseAdapter& owner, const MotorMessages& messa
                                                                   relay_callback, messages);
     }
 
-    for (const auto& message : messages) {
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto& message = messages[i];
         if (EncosDriverManager::Instance().IsBusRegistered(&owner, message.bus_idx)) {
-            if (!EncosDriverManager::Instance().DispatchReceive(&owner, message.bus_idx,
-                                                                message.data)) {
-                (void) EncosDriverManager::Instance().DispatchUnknownReceive(
-                    &owner, message.bus_idx, message.data);
+            if (EncosDriverManager::Instance().DispatchReceive(&owner, message.bus_idx,
+                                                               message.data) ||
+                EncosDriverManager::Instance().DispatchUnknownReceive(&owner, message.bus_idx,
+                                                                      message.data)) {
+                if (after_delivery)
+                    after_delivery(i);
             }
         } else {
             const auto dropped = unknown_bus_drop_count.fetch_add(1) + 1;

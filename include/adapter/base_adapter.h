@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "adapter/adapter_statistics.h"
+#include "adapter/pin_sample.h"
 #include "device/motor/types.h"
 #include "encos/export.h"
 #include "platform/log.h"
@@ -105,6 +106,12 @@ public:
     /** @brief 返回线程安全值快照；不支持统计的适配器返回空。读取不执行 IO。 */
     std::optional<AdapterStatistics> GetStatistics() const;
 
+    /** @brief 为已开启 PIN 采样的 Ethernet 会话注册回调，传入空函数注销。
+     * 回调在独立线程按投递顺序执行。替换或注销时丢弃旧订阅的排队项，并等待当前调用完成。
+     * 从回调内注销或销毁时，当前调用可以正常返回。
+     */
+    void SetPinSampleCallback(std::function<void(const PinSample&)> callback);
+
     virtual ~BaseAdapter();
 
     /**
@@ -195,6 +202,10 @@ public:
     void SetOnStatus(int bus_idx, int motor_idx, std::function<void(const MotorStatus&)> callback);
 
 protected:
+    /** @brief 由采样适配器在启动收发线程前启用回调入口。 */
+    void EnablePinSampleCallbacks();
+    /** @brief 将完整采样交给当前订阅，用户回调在接收线程以外执行。 */
+    void PublishPinSample(const PinSample& sample);
     /** @brief 初始化有界统计槽；仅在启动来源线程前调用。 */
     void InitializeStatistics(const AdapterStatistics& statistics, std::uint64_t stale_after_ms);
 
@@ -217,6 +228,9 @@ protected:
      * 此方法将传入消息交由管理器执行已注册路由和总线未知帧投递。
      */
     void OnMessage(const MotorMessages& messages);
+    /** @brief 每条消息完成总线投递时，在接收线程调用 after_delivery，参数是包内记录下标。 */
+    void OnMessage(const MotorMessages& messages,
+                   const std::function<void(std::size_t)>& after_delivery);
 
     /**
      * @brief 通过传输层发送底层电机消息

@@ -111,9 +111,8 @@ void ConfigureCanChannel(DatagramChannel& socket, unsigned channel, const Gatewa
 }
 }  // namespace
 
-GatewayInitialization InitializeCanChannels(DatagramChannel& socket,
-                                            const TimingFactory& make_timings,
-                                            const std::function<void(const CanError&)>& on_event) {
+GatewayInitialization PrepareCanChannels(DatagramChannel& socket, const TimingFactory& make_timings,
+                                         const std::function<bool()>& probe_capabilities) {
     GatewayInitialization result;
     auto& identity = result.identity;
     try {
@@ -157,9 +156,8 @@ GatewayInitialization InitializeCanChannels(DatagramChannel& socket,
         }
 
         result.timings = make_timings(result.channel_count);
-        for (unsigned channel = 0; channel < result.channel_count; ++channel) {
-            ConfigureCanChannel(socket, channel, result.timings[channel], identity, on_event);
-        }
+        if (!probe_capabilities || probe_capabilities())
+            result.capabilities = ProbeRelayCapabilities(socket, identity);
     } catch (...) {
         std::array<uint8_t, 64> unsubscribe{};
         gw_packet(unsubscribe.data(), GW_UNSUBSCRIBE, RequestId(), identity.data());
@@ -170,15 +168,17 @@ GatewayInitialization InitializeCanChannels(DatagramChannel& socket,
     }
     return result;
 }
-GatewayInitialization InitializeCanChannels(DatagramChannel& socket,
-                                            const GatewayChannelTimings& timings,
-                                            const std::function<void(const CanError&)>& on_event) {
-    return InitializeCanChannels(
-        socket,
-        [&](unsigned) {
-            return timings;
-        },
-        on_event);
+void ConfigureCanChannels(const std::vector<PreparedGateway>& gateways, bool require_emr2,
+                          const std::function<void(const CanError&)>& on_event) {
+    if (require_emr2 &&
+        std::any_of(gateways.begin(), gateways.end(), [](const PreparedGateway& gateway) {
+            return !gateway.config.capabilities.emr2;
+        }))
+        throw std::runtime_error("PIN sampling requires confirmed EMR2 gateway support");
+    for (const auto& [socket, config] : gateways)
+        for (unsigned channel = 0; channel < config.channel_count; ++channel)
+            ConfigureCanChannel(socket, channel, config.timings[channel], config.identity,
+                                on_event);
 }
 std::vector<Endpoint> DiscoverSlaves(const std::string& interface_name) {
     auto channel = OpenDiscovery(interface_name);
@@ -285,9 +285,11 @@ struct ManagementClient::Impl {
     std::atomic<bool> running{true};
     std::thread worker;
     GatewayInitialization initialization;
-    RelayCapabilities capabilities;
     std::atomic<bool> capabilities_valid{true};
     std::atomic<bool> capabilities_checking{false};
+    void InvalidateCapabilities() {
+        capabilities_valid = false;
+    }
     std::array<uint8_t, 16> identity{};
     // 重配请求槽：调用方入队，Loop() 在管理线程上执行——同一个 UDP 套接字只能有一个
     // 读者，两个线程各自 Wait/Receive 会互相吞掉应答。
@@ -313,7 +315,7 @@ struct ManagementClient::Impl {
 
     explicit Impl(const Endpoint& endpoint, LoggerPtr log, const TimingFactory& make_timings,
                   std::function<bool(unsigned)> devices,
-                  std::function<void(const CanError&)> statistics, bool start,
+                  std::function<void(const CanError&)> statistics,
                   const std::function<bool()>& probe_capabilities)
         : logger(std::move(log)),
           peer_name(endpoint.address),
@@ -322,11 +324,11 @@ struct ManagementClient::Impl {
         auto management = endpoint;
         management.port = GW_MGMT_PORT;
         sock = ConnectDatagram(management);
-        initialization = InitializeCanChannels(*sock, make_timings);
+        initialization = PrepareCanChannels(*sock, make_timings, probe_capabilities);
         identity = initialization.identity;
-        if (!probe_capabilities || probe_capabilities())
-            capabilities = ProbeRelayCapabilities(*sock, identity);
+    }
 
+    void Start() {
         for (unsigned channel = 0; channel < initialization.channel_count; ++channel) {
             const auto& timing = initialization.timings[channel];
             logger->info(
@@ -336,11 +338,6 @@ struct ManagementClient::Impl {
                 timing.data_bps, ToPerMille(timing.data_sample_point));
         }
 
-        if (start)
-            Start();
-    }
-
-    void Start() {
         worker = std::thread([this] {
             try {
                 Loop();
@@ -360,6 +357,15 @@ struct ManagementClient::Impl {
         FailPendingRequests();
         if (worker.joinable())
             worker.join();
+        Unsubscribe();
+    }
+
+    void Unsubscribe() noexcept {
+        std::array<uint8_t, 64> out{};
+        gw_packet(out.data(), GW_UNSUBSCRIBE, RequestId(), identity.data());
+        try {
+            (void) sock->Send(out.data(), out.size());
+        } catch (...) {}
     }
 
     void Reconfigure(unsigned channel, const GatewayCanTiming& timing) {
@@ -420,7 +426,7 @@ struct ManagementClient::Impl {
             const auto now = Clock::now();
             if (heartbeat.CheckTimeout(now)) {
                 network_diagnostics.Reset();
-                capabilities_valid = false;
+                InvalidateCapabilities();
                 logger->error("Ethernet slave={} disconnected: heartbeat timeout (500 ms)",
                               SlaveId(peer_name));
             }
@@ -459,12 +465,12 @@ struct ManagementClient::Impl {
             const auto event = DecodeCanError(packet.data(), 64, identity);
             if (!event || event->channel >= initialization.channel_count)
                 continue;
-            if (capabilities_valid && capabilities.emr2 && last_uptime &&
+            if (capabilities_valid && initialization.capabilities.emr2 && last_uptime &&
                 event->uptime - *last_uptime >= 0x80000000U) {
                 capabilities_checking = true;
-                if (!RecheckRelayCapabilities(*sock, identity, capabilities, *last_uptime,
-                                              event->uptime))
-                    capabilities_valid = false;
+                if (!RecheckRelayCapabilities(*sock, identity, initialization.capabilities,
+                                              *last_uptime, event->uptime))
+                    InvalidateCapabilities();
                 capabilities_checking = false;
             }
             last_uptime = event->uptime;
@@ -501,20 +507,21 @@ struct ManagementClient::Impl {
                 }
             }
         }
-        std::array<uint8_t, 64> out{};
-        gw_packet(out.data(), GW_UNSUBSCRIBE, RequestId(), identity.data());
-        (void) sock->Send(out.data(), out.size());
     }
 };
 
 ManagementClient::ManagementClient(const Endpoint& endpoint, LoggerPtr logger,
                                    const TimingFactory& make_timings,
                                    std::function<bool(unsigned)> has_devices,
-                                   std::function<void(const CanError&)> on_statistics, bool start,
+                                   std::function<void(const CanError&)> on_statistics,
                                    std::function<bool()> probe_capabilities)
     : impl_(std::make_unique<Impl>(endpoint, std::move(logger), make_timings,
-                                   std::move(has_devices), std::move(on_statistics), start,
+                                   std::move(has_devices), std::move(on_statistics),
                                    probe_capabilities)) {}
+
+PreparedGateway ManagementClient::PreparedCan() const {
+    return {*impl_->sock, impl_->initialization};
+}
 
 void ManagementClient::Start() {
     impl_->Start();
@@ -539,7 +546,7 @@ RelayCapabilities ManagementClient::Capabilities() const {
     if (!impl_->capabilities_valid.load())
         throw std::runtime_error(
             "Ethernet management unavailable; recreate adapter instead of changing relay protocol");
-    return impl_->capabilities;
+    return impl_->initialization.capabilities;
 }
 
 }  // namespace encos::ethernet

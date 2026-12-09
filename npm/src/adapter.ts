@@ -9,6 +9,23 @@ import { GloveWrapper } from './glove.js'
 import type { MotorStatus, MotorStatusDeltas, StatusCallback } from './native-types.js'
 import { FakeTools } from './fake-tools.js'
 
+export interface PinSample {
+  slaveId: number
+  gatewayId: number[]
+  originBus: number
+  originId: number
+  originFlags: number
+  feedbackBus: number
+  feedbackId: number
+  feedbackFlags: number
+  gmId: number[]
+  gmValid: number
+  /** T1、T2、T7、T8 为 PC 单调时钟，T3、T5、T6 为网关 RTC，T4 为原 CAN 通道 TSU。 */
+  rawNs: bigint[]
+  /** 各项对应 gmValid 的一位，有效项以 gmId 标识的主时钟为基准。 */
+  gmNs: bigint[]
+}
+
 function busKeyFromRawIndex(rawIndex: number): BusKey {
   if (rawIndex > 0xff) {
     return {
@@ -178,6 +195,13 @@ export class AdapterWrapper {
   updateBusExtend(extend: Record<string, unknown> | string): boolean { return this.#invoke('updateBusExtend', { extend }) }
   commit(): void { this.#invoke('commit') }
   setSyncMode(enabled: boolean): void { this.#invoke('setSyncMode', { enabled }) }
+
+  setPinSampleCallback(callback: StatusCallback<PinSample>): void {
+    this.#assertLive()
+    this.runtime._subscribe('adapter.onPinSample', { handle: this.handle }, callback
+      ? value => callback({ ...value, rawNs: value.rawNs.map(BigInt), gmNs: value.gmNs.map(BigInt) })
+      : null)
+  }
 
   getStatistics(): AdapterStatistics | null {
     this.#assertLive()

@@ -137,6 +137,41 @@ TEST(EthernetTransmitQueue, RejectionIsAtomicAndQueuedBatchesRemainWhole) {
     EXPECT_EQ(count, 4095u);
     EXPECT_TRUE(queue.Pop().empty());
 }
+TEST(EthernetTransmitQueue, SamplingCountsAcceptedPhysicalRecordsPerPeer) {
+    TransmitQueue a, b;
+    MotorMessage fd{};
+    fd.bus_idx = 0;
+    fd.data.frame_flags = kCanFrameFlagFdMask;
+    fd.data.len = 64;
+    ASSERT_TRUE(a.Push({fd, fd}, 3));
+    ASSERT_TRUE(b.Push({fd}, 3));
+    ASSERT_FALSE(a.Push(MotorMessages(4096, fd), 3));
+    ASSERT_TRUE(a.Push({fd, fd, fd, fd}, 3));
+    ASSERT_TRUE(b.Push({fd, fd}, 3));
+    QueuedPinSelection selected;
+    a.Pop(&selected);
+    EXPECT_EQ(selected.enqueued_ns, 0U);
+    b.Pop(&selected);
+    EXPECT_EQ(selected.enqueued_ns, 0U);
+    const auto messages = a.Pop(&selected);
+    EXPECT_EQ(selected.first, 0U);
+    EXPECT_GT(selected.enqueued_ns, 0U);
+    RelayWireOptions options{RelayProtocol::Emr2, 512};
+    auto packets = EncodePinSamplePackets(messages, selected.first, 3, selected.enqueued_ns,
+                                          options, MonotonicTimeNs);
+    ASSERT_EQ(packets.size(), 1U);
+    auto packet = DecodeRelayPackets(packets.front()).value().front();
+    const auto first = DecodePinSampleRequest(packet.type, packet.records.front());
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->at(0), selected.enqueued_ns);
+    EXPECT_GE(first->at(1), first->at(0));
+    EXPECT_FALSE(DecodePinSampleRequest(packet.type, packet.records[1]));
+    EXPECT_FALSE(DecodePinSampleRequest(packet.type, packet.records[2]));
+    EXPECT_EQ(DecodePinSampleRequest(packet.type, packet.records[3]), first);
+    b.Pop(&selected);
+    EXPECT_EQ(selected.first, 1U);
+    EXPECT_GT(selected.enqueued_ns, 0U);
+}
 }  // namespace encos::ethernet
 
 #include "ethernet/ethernet_management.h"
@@ -621,4 +656,83 @@ TEST(EthernetDiagnostics, PrintsSignedLwipError) {
     EXPECT_NE(text->find("last_send_error=-11"), std::string::npos);
 }
 
+}  // namespace encos::ethernet
+
+namespace encos::ethernet {
+TEST(EthernetTsn, DecodesAssociatedPinWithExplicitClockAndValidity) {
+    // 与固件EMR2报告相同的独立线格式（原请求序号7，回复自己的序号13）。
+    std::array<uint8_t, 76> raw{};
+    std::memcpy(raw.data(), "EMR2", 4);
+    raw[4] = 2;
+    raw[6] = 76;
+    raw[8] = 76;
+    raw[16] = 13;
+    raw[32] = 1;
+    raw[34] = 24;
+    raw[36] = 1;
+    raw[37] = 1;
+    raw[38] = 1;
+    raw[39] = 3;
+    raw[40] = 1;
+    raw[44] = 42;
+    raw[48] = 1;
+    raw[52] = 0xf0;
+    raw[59] = 0xa1;
+    raw[60] = 2;
+    raw[62] = 12;
+    raw[64] = 36;
+    raw[68] = 7;
+    raw[72] = 255;
+    raw[73] = 255;
+    std::optional<PinReport> rpt;
+    const auto decode = [&] {
+        return DecodePayload(raw.data(), raw.size(), &rpt);
+    };
+    auto messages = decode();
+    ASSERT_TRUE(messages && messages->empty());
+    ASSERT_TRUE(rpt);
+    EXPECT_EQ(rpt->session, 36u);
+    EXPECT_EQ(rpt->sequence, 7u);
+    EXPECT_EQ(rpt->port, 1);
+    EXPECT_EQ(rpt->timestamp_ns, (uint64_t{1} << 32) + 42);
+    EXPECT_EQ(rpt->gm_id[0], 0xf0);
+    EXPECT_TRUE(rpt->valid);
+    EXPECT_TRUE(rpt->synchronized);
+    raw[39] = 1;
+    EXPECT_FALSE(decode());
+    EXPECT_FALSE(rpt);
+    raw[38] = 0;
+    EXPECT_FALSE(decode());  // 本地时间不能同时声明GM。
+    raw[52] = 0;
+    raw[59] = 0;
+    ASSERT_TRUE(decode());
+    ASSERT_TRUE(rpt);
+    EXPECT_FALSE(rpt->synchronized);
+    raw[39] = 0;
+    EXPECT_FALSE(decode());
+    raw[44] = 0;
+    raw[48] = 0;
+    ASSERT_TRUE(decode());
+    ASSERT_TRUE(rpt);
+    EXPECT_FALSE(rpt->valid);
+    raw[72] = 0;
+    EXPECT_FALSE(decode());
+    raw[72] = 255;
+    raw[40] = 9;
+    EXPECT_FALSE(decode());
+    for (auto event : {2, 3, 4, 99}) {
+        raw[37] = event;
+        const auto ignored = decode();
+        ASSERT_TRUE(ignored && ignored->empty());
+        EXPECT_FALSE(rpt);
+    }
+    // 旧版保留 TLV 允许只有关联字段，或出现未知时间戳版本。
+    raw[37] = 1;
+    raw[36] = 42;
+    ASSERT_TRUE(decode());
+    EXPECT_FALSE(rpt);
+    raw[32] = 3;
+    ASSERT_TRUE(decode());
+    EXPECT_FALSE(rpt);
+}
 }  // namespace encos::ethernet

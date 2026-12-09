@@ -43,6 +43,17 @@ else()
     pkg_check_modules(XDP REQUIRED IMPORTED_TARGET libxdp)
     pkg_check_modules(BPF REQUIRED IMPORTED_TARGET libbpf)
     pkg_check_modules(SYSTEMD REQUIRED libsystemd)
+    find_package(Threads REQUIRED)
+    target_sources(EthernetAdapterSupport PRIVATE transport/linux/pin_clock_session.cc)
+    add_executable(EthernetPinClockExecutable transport/linux/tsn_clock.cc transport/linux/tsn_gate_kernel.cc)
+    target_include_directories(EthernetPinClockExecutable PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../include ${CMAKE_CURRENT_SOURCE_DIR}/..)
+    target_link_libraries(EthernetPinClockExecutable PRIVATE Threads::Threads)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+        target_link_libraries(EthernetPinClockExecutable PRIVATE stdc++fs)
+    endif()
+    set_target_properties(EthernetPinClockExecutable PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugins" INSTALL_RPATH "")
+    add_dependencies(EthernetAdapterSupport EthernetPinClockExecutable)
     find_program(BPF_CLANG NAMES clang clang-20 clang-19 clang-18 clang-17 clang-16 REQUIRED)
     set(_ethernet_link_libraries PkgConfig::XDP PkgConfig::BPF)
     if(ENCOS_PORTABLE_LINUX)
@@ -74,7 +85,7 @@ else()
     add_custom_target(EthernetXdpFilter DEPENDS "${bpf_output}")
     target_sources(EthernetManagement PRIVATE transport/linux/datagram.cc)
     target_sources(EthernetAdapterSupport PRIVATE transport/linux/xdp.cc transport/linux/factory.cc
-        transport/linux/host_network.cc transport/linux/network_manager.cc)
+        transport/linux/host_network.cc transport/linux/network_manager.cc transport/linux/tsn_gate.cc)
     if(ENCOS_PORTABLE_LINUX)
         find_library(ETHERNET_PORTABLE_CAP_LIBRARY NAMES libcap.a
             PATHS ${ETHERNET_PORTABLE_STATIC_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
@@ -82,14 +93,15 @@ else()
     else()
         find_library(ETHERNET_CAP_LIBRARY cap REQUIRED)
     endif()
+    target_link_libraries(EthernetPinClockExecutable PRIVATE ${ETHERNET_CAP_LIBRARY})
     target_link_libraries(EthernetAdapterSupport PRIVATE ${_ethernet_link_libraries}
         ${ETHERNET_CAP_LIBRARY} ${SYSTEMD_LIBRARIES})
     target_include_directories(EthernetAdapterSupport PRIVATE ${SYSTEMD_INCLUDE_DIRS})
     target_include_directories(EthernetAdapterSupport PRIVATE ${XDP_INCLUDE_DIRS} ${BPF_INCLUDE_DIRS})
-    add_library(EthernetXdpSession STATIC transport/linux/xdp_session.cc)
+    add_library(EthernetXdpSession STATIC transport/linux/xdp_session.cc transport/linux/tsn_gate_kernel.cc)
     set_target_properties(EthernetXdpSession PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(EthernetXdpSession PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-    target_include_directories(EthernetXdpSession PUBLIC ${XDP_INCLUDE_DIRS} ${BPF_INCLUDE_DIRS})
+    target_include_directories(EthernetXdpSession PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../../include ${XDP_INCLUDE_DIRS} ${BPF_INCLUDE_DIRS})
     target_link_libraries(EthernetXdpSession PUBLIC ${_ethernet_link_libraries}
         ${ETHERNET_CAP_LIBRARY})
     if(ENCOS_STATIC_MODE)
@@ -118,6 +130,28 @@ if(NOT ENCOS_STATIC_MODE)
     add_dependencies(EthernetPlugin ${ethernet_helper})
 endif()
 if(ENCOS_ENABLE_INSTALL)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        install(TARGETS EthernetPinClockExecutable RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/encos)
+        install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/70-encos-ptp.rules DESTINATION lib/udev/rules.d)
+        configure_file(
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/set_pin_clock_capabilities.sh.in
+            ${CMAKE_CURRENT_BINARY_DIR}/set_pin_clock_capabilities.sh
+            @ONLY
+        )
+        install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/set_pin_clock_capabilities.sh
+            DESTINATION ${ENCOS_PLUGIN_INSTALL_LIBDIR})
+        install(CODE "
+            if(\"\$ENV{DESTDIR}\" STREQUAL \"\")
+                execute_process(
+                    COMMAND \"\${CMAKE_INSTALL_PREFIX}/${ENCOS_PLUGIN_INSTALL_LIBDIR}/set_pin_clock_capabilities.sh\" \"\${CMAKE_INSTALL_PREFIX}\" --reload-udev
+                    RESULT_VARIABLE _pin_caps
+                )
+                if(NOT _pin_caps EQUAL 0)
+                    message(FATAL_ERROR \"Failed to authorize EthernetPinClockExecutable.\")
+                endif()
+            endif()
+        ")
+    endif()
     install(TARGETS ${ethernet_helper} RUNTIME DESTINATION ${ENCOS_PLUGIN_INSTALL_LIBDIR})
     if(NOT WIN32)
         install(FILES ${bpf_output} DESTINATION ${ENCOS_PLUGIN_INSTALL_LIBDIR})
@@ -162,6 +196,7 @@ if(WIN32)
 else()
     list(APPEND ethernet_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/test/ethernet_datagram_linux_test.cc
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/tsn_gate_rollback_test.cc
         ${CMAKE_CURRENT_SOURCE_DIR}/test/ethernet_host_network_test.cc)
 endif()
 if(ENCOS_BUILD_TESTS)

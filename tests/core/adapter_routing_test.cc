@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <gtest/gtest.h>
 #include <string>
 #include <thread>
@@ -17,6 +18,7 @@
 #include "device/motor/motor.h"
 #include "driver_manager_test_access.h"
 #include "encos/driver_manager.h"
+#include "support/base_adapter_test_access.h"
 #include "test_adapter.h"
 
 namespace encos {
@@ -67,6 +69,42 @@ Battery* CreatePacketRoute(Bus* bus, int device_id, std::uint32_t can_id,
         return binding;
     };
     return static_cast<Battery*>(impl.CreateDevice(bus, device_id, recipe));
+}
+
+TEST_F(AdapterRoutingTest, SampleFollowsIndividualBusDeliveryAndCanUnsubscribeInsideCallback) {
+    EXPECT_THROW(adapter_->SetPinSampleCallback([](const PinSample&) {}), std::logic_error);
+    BaseAdapterTestAccess::EnablePinSamples(adapter_);
+    std::promise<std::uint32_t> seen;
+    auto result = seen.get_future();
+    std::vector<unsigned> order;
+    ASSERT_NE(CreatePacketRoute(bus_, 7, 0x123,
+                                [&](const MotorPackMsg& packet) {
+                                    order.push_back(packet.data[0]);
+                                }),
+              nullptr);
+    adapter_->SetPinSampleCallback([&](const PinSample& sample) {
+        adapter_->SetPinSampleCallback(nullptr);
+        seen.set_value(sample.origin_id);
+    });
+    MotorMessage first{}, last{};
+    first.bus_idx = last.bus_idx = 3;
+    first.data.id = last.data.id = 0x123;
+    first.data.len = last.data.len = 1;
+    first.data.data[0] = 1;
+    last.data.data[0] = 3;
+    MotorMessage unregistered = first;
+    unregistered.bus_idx = 4;
+    BaseAdapterTestAccess::Deliver(adapter_, {first, unregistered, last}, [&](std::size_t i) {
+        order.push_back(i == 0 ? 2 : 4);
+        if (i == 0) {
+            PinSample sample;
+            sample.origin_id = first.data.id;
+            BaseAdapterTestAccess::PublishPinSample(adapter_, sample);
+        }
+    });
+    EXPECT_EQ(order, (std::vector<unsigned>{1, 2, 3, 4}));
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(result.get(), 0x123U);
 }
 
 TEST_F(AdapterRoutingTest, GroupedFdDeliversExactFirstThenDlcSizedSlotsIncludingZeroData) {

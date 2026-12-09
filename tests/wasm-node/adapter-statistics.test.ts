@@ -19,6 +19,26 @@ function adapter(backend: RuntimeBackend): AdapterWrapper {
 }
 
 describe('adapter common statistics', () => {
+  it('preserves nanosecond precision in native PIN callbacks and unregisters on null', () => {
+    const epoch = 1_800_000_000_000_000_001n
+    let handler: ((value: any) => void) | null = null
+    const instance = adapter({ kind: 'native', calls: {}, lastError: '',
+      subscribe(name, args, callback) {
+        expect(name).toBe('adapter.onPinSample')
+        expect(args.handle).toBe(7)
+        handler = callback
+        if (callback) callback({ rawNs: [0, epoch], gmNs: [epoch, 123] })
+      }
+    })
+    instance.setPinSampleCallback(sample => {
+      expect(sample.rawNs).toEqual([0n, epoch])
+      expect(sample.gmNs).toEqual([epoch, 123n])
+    })
+    expect(handler).toBeTypeOf('function')
+    instance.setPinSampleCallback(null)
+    expect(handler).toBeNull()
+  })
+
   it('reports unsupported for WASM without invoking native-only operations', () => {
     expect(adapter({ kind: 'wasm', calls: {}, lastError: '' }).getStatistics()).toBeNull()
   })

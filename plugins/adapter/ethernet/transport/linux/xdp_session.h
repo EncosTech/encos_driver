@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "external/json.hpp"
 #include "xdp_shared.h"
 
 namespace encos::ethernet {
@@ -28,6 +29,8 @@ public:
     int SocketFd() const;
     /** @brief 返回会话持有的 UMEM 文件描述符，调用者不能关闭原描述符。 */
     int MemoryFd() const;
+    /** @brief 仅在本会话独占挂载的接口上安装或核对门表。 */
+    nlohmann::json ConfigureGate(nlohmann::json request);
 
 private:
     struct Impl;

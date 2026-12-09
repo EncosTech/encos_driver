@@ -77,11 +77,11 @@ public:
             expected_data_sp[channel].store(data_sp);
         }
     }
-    explicit Gateway(unsigned failure = 0, unsigned channel_count = 8) {
+    explicit Gateway(unsigned failure = 0, unsigned channel_count = 8, bool emr2 = false) {
         ExpectUniform(1000000, 5000000, 750, 875);
         channels_[0].peer = &channels_[1];
         channels_[1].peer = &channels_[0];
-        worker_ = std::thread([this, failure, channel_count] {
+        worker_ = std::thread([this, failure, channel_count, emr2] {
             while (running_) {
                 if (!channels_[1].Wait(20))
                     continue;
@@ -98,6 +98,10 @@ public:
                     packet[12] = 42;
                     packet[46] = failure == 3 ? 3 : 7;
                     packet[47] = static_cast<uint8_t>(channel_count);
+                } else if (type == GW_CAPABILITIES_GET && emr2) {
+                    packet[5] = GW_CAPABILITIES;
+                    gw_put32(packet.data() + 28, 3);
+                    gw_put32(packet.data() + 32, 512);
                 } else if (type == GW_CAN_SET) {
                     const auto channel = gw_get32(packet.data() + 28);
                     EXPECT_LT(channel, channel_count);
@@ -150,7 +154,46 @@ private:
     std::atomic<bool> running_{true};
     std::thread worker_;
 };
+GatewayInitialization InitializeCanChannels(
+    DatagramChannel& socket, const TimingFactory& timings,
+    const std::function<void(const CanError&)>& on_event = {}) {
+    auto prepared = PrepareCanChannels(socket, timings, [] {
+        return false;
+    });
+    ConfigureCanChannels({{socket, prepared}}, false, on_event);
+    return prepared;
+}
+GatewayInitialization InitializeCanChannels(
+    DatagramChannel& socket, const GatewayChannelTimings& timings = {},
+    const std::function<void(const CanError&)>& on_event = {}) {
+    return InitializeCanChannels(
+        socket,
+        [&](unsigned) {
+            return timings;
+        },
+        on_event);
+}
 }  // namespace
+TEST(EthernetInitialization, SamplingChecksBothGatewaysBeforeWritingEither) {
+    Gateway first(0, 2, true), legacy(0, 2, false);
+    auto defaults = [](unsigned) {
+        return GatewayChannelTimings{};
+    };
+    auto first_config = PrepareCanChannels(first.client(), defaults, {});
+    auto second_config = PrepareCanChannels(legacy.client(), defaults, {});
+    EXPECT_TRUE(first_config.capabilities.emr2);
+    EXPECT_EQ(first_config.capabilities.features, 0U);
+    EXPECT_FALSE(second_config.capabilities.emr2);
+    EXPECT_THROW(ConfigureCanChannels(
+                     {{first.client(), first_config}, {legacy.client(), second_config}}, true),
+                 std::runtime_error);
+    EXPECT_EQ(first.sets.load(), 0U);
+    EXPECT_EQ(legacy.sets.load(), 0U);
+
+    // 没有 PIN 扩展位的 EMR2 网关仍可启动并取得普通反馈。
+    ConfigureCanChannels({{first.client(), first_config}}, true);
+    EXPECT_EQ(first.mask.load(), 3U);
+}
 TEST(EthernetInitialization, ConfiguresEveryChannelOnEveryInitializationAndRetries) {
     Gateway gateway;
     unsigned events = 0;
@@ -236,6 +279,27 @@ TEST(EthernetInitialization, ConfiguresEachChannelWithItsOwnTiming) {
     EXPECT_EQ(gateway.last_nominal[5].load(), 500000U);
     EXPECT_EQ(gateway.last_nominal[4].load(), 1000000U);
     EXPECT_EQ(gateway.last_nominal[0].load(), 1000000U);
+}
+
+TEST(EthernetInitialization, FirstCanSetUsesBusOverridesOnBenchEntryAndRestore) {
+    Gateway gateway;
+    gateway.expected_nominal[1].store(500000);
+    gateway.expected_nominal_sp[1].store(800);
+    nlohmann::json profile = {{"bitrate", 1000000},
+                              {"buses", {{"249:1", {{"bitrate", 500000}, {"sample_point", 0.8}}}}},
+                              {"tsn", {{"enabled", true}, {"sample_every", 100}}}};
+    for (unsigned opening = 0; opening < 2; ++opening) {
+        const auto extend = AdapterExtend::Parse(profile.dump());
+        const auto initialized = InitializeCanChannels(gateway.client(), [&](unsigned count) {
+            return BuildGatewayChannelTimings(extend, 249, count);
+        });
+        EXPECT_EQ(initialized.channel_count, 8U);
+        // Gateway checks every received GW_CAN_SET, including each channel's first write.
+        EXPECT_EQ(gateway.last_nominal[0].load(), 1000000U);
+        EXPECT_EQ(gateway.last_nominal[1].load(), 500000U);
+        EXPECT_EQ(gateway.last_nominal_sp[1].load(), 800U);
+        profile.erase("tsn");
+    }
 }
 
 TEST(EthernetInitialization, EmptyEnvelopeKeepsGatewayDefaults) {

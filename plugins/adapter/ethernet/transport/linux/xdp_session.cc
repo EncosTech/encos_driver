@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <xdp/xsk.h>
 
+#include "tsn_gate_kernel.h"
 #include "utils/fdBroker/file_capabilities.h"
 
 namespace encos::ethernet {
@@ -103,7 +104,9 @@ struct XdpSession::Impl {
     unsigned interface_index = 0;
     int program_fd = -1;
     bool attached = false;
+    std::unique_ptr<tsn::Gate> gate;
     ~Impl() {
+        gate.reset();
         if (attached) {
             bpf_xdp_attach_opts options{};
             options.sz = sizeof(options);
@@ -154,6 +157,9 @@ struct XdpSession::Impl {
                                     &rx, &tx, &socket_config);
         if (result) {
             errno = -result;
+            if (errno == EBUSY || errno == EADDRINUSE)
+                throw std::runtime_error(std::string(request.interface_name) +
+                                         ": Ethernet interface already in use");
             Require(false, "AF_XDP socket bind in generic/copy mode");
         }
         object = data ? bpf_object__open_mem(data, size, nullptr)
@@ -178,9 +184,12 @@ struct XdpSession::Impl {
         auto* program = bpf_object__find_program_by_name(object, "ethernet_redirect");
         Require(program != nullptr, "Find XDP program");
         program_fd = bpf_program__fd(program);
-        Require(bpf_xdp_attach(static_cast<int>(interface_index), program_fd,
-                               XDP_FLAGS_SKB_MODE | XDP_FLAGS_UPDATE_IF_NOEXIST, nullptr) == 0,
-                "Attach XDP filter (existing XDP program is not replaced)");
+        result = bpf_xdp_attach(static_cast<int>(interface_index), program_fd,
+                                XDP_FLAGS_SKB_MODE | XDP_FLAGS_UPDATE_IF_NOEXIST, nullptr);
+        if (result == -EEXIST || result == -EBUSY)
+            throw std::runtime_error(std::string(request.interface_name) +
+                                     ": Ethernet interface already in use");
+        Require(result == 0, "Attach XDP filter (existing XDP program is not replaced)");
         attached = true;
     }
 };
@@ -205,5 +214,28 @@ int XdpSession::SocketFd() const {
 }
 int XdpSession::MemoryFd() const {
     return impl_->memory_fd;
+}
+nlohmann::json XdpSession::ConfigureGate(nlohmann::json request) {
+    const auto index = impl_->interface_index;
+    char name[IF_NAMESIZE]{};
+    if (!impl_->attached || !if_indextoname(index, name) || request.at("interface") != name)
+        throw std::runtime_error("Gate request must match the attached Ethernet interface");
+    if (request.at("op") == "off" && request.size() == 2) {
+        if (impl_->gate)
+            throw std::runtime_error("An active gate is held by this adapter");
+        tsn::CheckInactive(name);
+        return {{"state", "off"}, {"interface", name}, {"ifindex", index}};
+    }
+    if (request.at("op") != "on" || impl_->gate)
+        throw std::runtime_error("Invalid or repeated gate request");
+    request.erase("op");
+    auto gate = std::make_unique<tsn::Gate>(request);
+    auto result = gate->Spec();
+    if (result.at("ifindex") != index)
+        throw std::runtime_error("Ethernet interface changed while configuring the gate");
+    gate->Install();
+    result["state"] = "active";
+    impl_->gate = std::move(gate);
+    return result;
 }
 }  // namespace encos::ethernet

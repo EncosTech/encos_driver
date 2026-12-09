@@ -16,6 +16,7 @@ const helpers = [
   ["CanFdBrokerExecutable", ["cap_net_raw", "cap_net_admin"]],
   ["EthercatFdBrokerExecutable", ["cap_net_raw", "cap_net_admin"]],
   ["EthernetXdpBrokerExecutable", ["cap_net_raw", "cap_net_admin", "cap_bpf"]],
+  ["EthernetPinClockExecutable", ["cap_net_raw", "cap_net_admin"]],
   ["ThreadPriorityHelper", ["cap_sys_nice"]],
 ] as const;
 
@@ -35,10 +36,17 @@ export function createPermissionApi(dependencies: PermissionDependencies) {
     const root = await dependencies.realpath(dependencies.packageRoot);
     const missing: PermissionStatus["missing"] = [];
     for (const [name, required] of helpers) {
-      const target = join(root, "runtime", "lib", "encosPlugins", name);
+      const pluginTarget = join(root, "runtime", "lib", "encosPlugins", name);
+      let target = pluginTarget;
       let resolved: string;
       try {
-        resolved = await dependencies.realpath(target);
+        if (name === "EthernetPinClockExecutable") {
+          target = join(root, "runtime", "libexec", "encos", name);
+          resolved = await dependencies.realpath(pluginTarget).catch(() => dependencies.realpath(target));
+          target = resolved;
+        } else {
+          resolved = await dependencies.realpath(target);
+        }
       } catch {
         missing.push({ target, capabilities: [...required] });
         continue;

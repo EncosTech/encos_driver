@@ -276,6 +276,30 @@ Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& 
 }
 std::function<void()> BindNativeCallback(wasm::RuntimeStore& store, const std::string& op,
                                          const Json& a, Emit emit) {
+    if (op == "adapter.onPinSample") {
+        auto* adapter = Require(store.ResolveAdapter(a.at("handle")))->adapter;
+        std::function<void(const PinSample&)> callback;
+        if (emit) {
+            callback = [emit](const PinSample& s) {
+                emit({{"slaveId", s.slave_id},
+                      {"gatewayId", s.gateway_id},
+                      {"originBus", s.origin_bus},
+                      {"originId", s.origin_id},
+                      {"originFlags", s.origin_flags},
+                      {"feedbackBus", s.feedback_bus},
+                      {"feedbackId", s.feedback_id},
+                      {"feedbackFlags", s.feedback_flags},
+                      {"gmId", s.gm_id},
+                      {"gmValid", s.gm_valid},
+                      {"rawNs", s.raw_ns},
+                      {"gmNs", s.gm_ns}});
+            };
+        }
+        adapter->SetPinSampleCallback(std::move(callback));
+        return [adapter] {
+            adapter->SetPinSampleCallback(nullptr);
+        };
+    }
     if (op == "adapter.onStatus") {
         auto* adapter = Require(store.ResolveAdapter(a.at("handle")))->adapter;
         int bus = CheckedInteger<int>(a.at("busIndex")),

@@ -27,25 +27,30 @@ std::vector<Endpoint> DiscoverSlaves(const std::string& interface_name);
 /** @brief 在已有广播通道上执行发现与身份校验，可用于模拟网关测试。 */
 std::vector<Endpoint> DiscoverSlaves(DiscoveryChannel& channel, const std::string& interface_name);
 
-/** @brief 完成握手及 CAN 配置后的身份、实际通道数和生效时序 */
+/** @brief 握手取得的身份、通道数和协议能力，以及待下发的 CAN 时序。 */
 struct GatewayInitialization {
     std::array<uint8_t, 16> identity{};
     unsigned channel_count = 0;
     GatewayChannelTimings timings{};
+    RelayCapabilities capabilities{};
 };
 
 /** @brief 按握手通道数构造并校验时序，在任何 CAN_SET 下发前调用 */
 using TimingFactory = std::function<GatewayChannelTimings(unsigned)>;
 
-/** @brief 订阅并配置实际 CAN 通道；失败时取消订阅并抛异常 */
-GatewayInitialization InitializeCanChannels(
-    DatagramChannel& socket, const TimingFactory& make_timings,
-    const std::function<void(const CanError&)>& on_event = {});
+/** @brief 订阅并校验通道和协议能力，准备阶段不写 CAN 时序。 */
+GatewayInitialization PrepareCanChannels(DatagramChannel& socket, const TimingFactory& make_timings,
+                                         const std::function<bool()>& probe_capabilities);
 
-/** @brief 使用给定时序配置实际 CAN 通道；数组中超出设备通道数的容量不下发 */
-GatewayInitialization InitializeCanChannels(
-    DatagramChannel& socket, const GatewayChannelTimings& timings = GatewayChannelTimings{},
-    const std::function<void(const CanError&)>& on_event = {});
+/** @brief 已订阅的管理通道及其准备好的 CAN 参数。 */
+struct PreparedGateway {
+    DatagramChannel& socket;
+    const GatewayInitialization& config;
+};
+
+/** @brief 先校验所有网关的采样协议要求，再发送第一条 CAN 配置。 */
+void ConfigureCanChannels(const std::vector<PreparedGateway>& gateways, bool require_emr2,
+                          const std::function<void(const CanError&)>& on_event = {});
 
 /** @brief 只读能力探测；200ms 内未收到匹配响应时保守返回 EMR1。 */
 RelayCapabilities ProbeRelayCapabilities(DatagramChannel& socket,
@@ -61,15 +66,18 @@ class ManagementClient {
 public:
     ManagementClient(const Endpoint& endpoint, LoggerPtr logger, const TimingFactory& make_timings,
                      std::function<bool(unsigned)> has_devices = {},
-                     std::function<void(const CanError&)> on_statistics = {}, bool start = true,
+                     std::function<void(const CanError&)> on_statistics = {},
                      std::function<bool()> probe_capabilities = {});
 
-    /** @brief 启动管理接收线程，仅调用一次。 */
+    /** @brief CAN 配置完成后启动管理接收线程，仅调用一次。 */
     void Start();
+
+    /** @brief 获取本会话的 CAN 初始化目标，仅在启动接收线程前使用。 */
+    PreparedGateway PreparedCan() const;
 
     ~ManagementClient();
 
-    /** @brief 返回已握手并完成初始化的设备能力和时序 */
+    /** @brief 返回握手结果及各通道的目标时序。 */
     const GatewayInitialization& Initialization() const;
 
     /**

@@ -26,6 +26,8 @@
 #define GW_CAPABILITIES_GET 14U
 #define GW_CAPABILITIES 15U
 #define GW_NETWORK_EVENT 16U
+#define GW_FEATURE_PIN_SAMPLE_V1 (1U << 0)
+#define GW_FEATURE_PIN_GM (1U << 1)
 
 static inline uint32_t gw_get32(const uint8_t* p) {
     return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;

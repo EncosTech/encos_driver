@@ -5,6 +5,7 @@
 // clang-format off
 #include "socket.h"
 // clang-format on
+#include <chrono>
 #include <map>
 #include <stdexcept>
 
@@ -46,7 +47,7 @@ public:
     bool SendPayload(unsigned slave, const std::vector<uint8_t>& payload) override {
         return peers_.at(slave)->Send(payload.data(), payload.size());
     }
-    MotorMessages Receive() override {
+    MotorMessages Receive(std::vector<ReceivedPinSample>*) override {
         WSAResetEvent(readable_.handle);
         MotorMessages result;
         for (const auto& peer : peers_) {

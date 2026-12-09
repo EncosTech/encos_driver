@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -50,6 +51,7 @@ int main(int argc, char** argv) {
         return 2;
     constexpr int control = 3;
     try {
+        Require(fcntl(control, F_SETFD, FD_CLOEXEC) == 0, "Protect broker control descriptor");
         int type = 0;
         socklen_t type_size = sizeof(type);
         Require(getsockopt(control, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 &&
@@ -64,8 +66,33 @@ int main(int argc, char** argv) {
         session.OpenFile(request, path.string());
         const std::array<int, 2> fds{session.SocketFd(), session.MemoryFd()};
         Reply(control, encos_xdp_reply{}, &fds);
-        char command = 0;
-        while (recv(control, &command, 1, 0) < 0 && errno == EINTR) {}
+        std::array<char, 16384> packet{};
+        for (;;) {
+            const auto count = recv(control, packet.data(), packet.size(), MSG_TRUNC);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                break;
+            nlohmann::json result;
+            try {
+                if (static_cast<size_t>(count) > packet.size())
+                    throw std::invalid_argument("Oversized gate request");
+                auto request = nlohmann::json::parse(
+                    packet.data(), packet.data() + count,
+                    [](int depth, nlohmann::json::parse_event_t, nlohmann::json&) {
+                        if (depth > 8)
+                            throw std::invalid_argument("Invalid gate request depth");
+                        return true;
+                    });
+                result = session.ConfigureGate(std::move(request));
+            } catch (const std::exception& error) {
+                result = {{"state", "error"}, {"error", error.what()}};
+            }
+            const auto reply = result.dump();
+            if (send(control, reply.data(), reply.size(), MSG_NOSIGNAL) !=
+                static_cast<ssize_t>(reply.size()))
+                break;
+        }
         return 0;
     } catch (const std::exception& error) {
         encos_xdp_reply reply{};

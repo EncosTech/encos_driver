@@ -3,8 +3,13 @@
 
 #pragma once
 #include <memory>
+#include <stdexcept>
 
+#ifdef __linux__
+#include "ethernet/transport/linux/tsn_clock.h"
+#endif
 #include "ethernet/protocol/ipv4.h"
+#include "ethernet/protocol/management_protocol.h"
 #include "utils/emr2/relay_frame.h"
 namespace encos::ethernet {
 /** @brief 数据通道：Linux使用AF_XDP，Windows使用Winsock UDP。 */
@@ -22,7 +27,18 @@ public:
             messages.push_back(record.message);
         return Send(slave, messages);
     }
-    virtual MotorMessages Receive() = 0;
+    /** @brief 在已建立的数据会话中设置或核实主机门控。 */
+    virtual std::string ConfigureGate(TsnSubscription&) {
+        throw std::runtime_error("Ethernet TSN gating requires Linux TAPRIO");
+    }
+    /** @brief 向适配器交付单独的 PIN 报告。 */
+#ifdef __linux__
+    /** @brief 核对本地 PHC 能力，建立适配器私有的采样对时会话。 */
+    virtual std::unique_ptr<PinClockSession> OpenPinClock() {
+        throw std::runtime_error("Ethernet PIN sampling requires a hardware timestamp clock");
+    }
+#endif
+    virtual MotorMessages Receive(std::vector<ReceivedPinSample>* samples = nullptr) = 0;
     virtual void Wait(int milliseconds) = 0;
     virtual void Notify() = 0;
 };
