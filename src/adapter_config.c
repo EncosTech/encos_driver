@@ -1,41 +1,71 @@
 // SPDX-FileCopyrightText: 2026 Encos
 // SPDX-License-Identifier: MIT
 
+#include "adapter_config.h"
+
 #include <math.h>
 #include <stdio.h>
 
-#include "example_igh/ethercat_layer.h"
+static bool has_timing(const EcAdapterConfig* config) {
+    return config->bitrate || config->dbitrate || config->sample_point != 0.0 ||
+           config->dsample_point != 0.0;
+}
 
-static bool valid_config(const EcMaster* master, const EcAdapterConfig* config) {
-    return config->slave_id < master->layout.slave_count && config->slave_id < 16 &&
-           config->bus_id < 8 &&
-           config->bus_id < master->layout.slaves[config->slave_id].bus_count &&
-           config->bitrate > 0 && config->dbitrate > 0 && isfinite(config->sample_point) &&
-           config->sample_point > 0.0 && config->sample_point < 1.0 &&
-           isfinite(config->dsample_point) && config->dsample_point > 0.0 &&
-           config->dsample_point < 1.0;
+static bool valid_config(const EcLayoutTable* table, const EcAdapterConfig* config) {
+    if (config->slave_id >= table->slave_count || config->slave_id >= 16 || config->bus_id >= 8) {
+        return false;
+    }
+    const EcSlavePdoLayout* layout = &table->slaves[config->slave_id];
+    const bool slots = config->has_slots || config->slots != 0;
+    if (slots && (!layout->gateway || config->slots < 0 || config->slots > 20 ||
+                  (size_t) config->slots != ec_bus_slots(layout, config->bus_id))) {
+        return false;
+    }
+    if (!has_timing(config)) {
+        return slots;
+    }
+    return (!layout->gateway || ec_bus_slots(layout, config->bus_id) != 0) && config->bitrate > 0 &&
+           config->dbitrate > 0 && isfinite(config->sample_point) && config->sample_point > 0.0 &&
+           config->sample_point < 1.0 && isfinite(config->dsample_point) &&
+           config->dsample_point > 0.0 && config->dsample_point < 1.0;
+}
+
+bool ec_validate_adapter_configs(const EcLayoutTable* table, const EcAdapterConfig* configs,
+                                 size_t count) {
+    if (!table || count > 16 * 8 || (count && !configs)) {
+        return false;
+    }
+    bool seen[16][8] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        const EcAdapterConfig* cfg = &configs[i];
+        if (!valid_config(table, cfg) || seen[cfg->slave_id][cfg->bus_id]) {
+            fprintf(stderr, "Invalid or duplicate CAN configuration at slave %u bus %u.\n",
+                    cfg->slave_id, cfg->bus_id);
+            return false;
+        }
+        seen[cfg->slave_id][cfg->bus_id] = true;
+    }
+    return true;
 }
 
 bool ec_master_configure_adapters(EcMaster* master, const EcAdapterConfig* configs, size_t count) {
-    if (master == NULL || master->initialized || (count != 0 && configs == NULL)) {
+    if (!master || master->initialized ||
+        !ec_validate_adapter_configs(&master->layout, configs, count)) {
         return false;
     }
     for (size_t i = 0; i < count; ++i) {
-        if (!valid_config(master, &configs[i]) ||
-            master->slave_configs[configs[i].slave_id] == NULL) {
-            fprintf(stderr, "Invalid CAN timing config at entry %zu.\n", i);
+        const EcAdapterConfig* cfg = &configs[i];
+        if (cfg->bus_id >= master->layout.slaves[cfg->slave_id].bus_count ||
+            !master->slave_configs[cfg->slave_id]) {
+            fprintf(stderr, "Unmapped CAN target at entry %zu.\n", i);
             return false;
-        }
-        for (size_t j = 0; j < i; ++j) {
-            if (configs[i].slave_id == configs[j].slave_id &&
-                configs[i].bus_id == configs[j].bus_id) {
-                fprintf(stderr, "Duplicate CAN timing target at entry %zu.\n", i);
-                return false;
-            }
         }
     }
     for (size_t i = 0; i < count; ++i) {
         const EcAdapterConfig* config = &configs[i];
+        if (!has_timing(config)) {
+            continue;
+        }
         const uint16_t index = (uint16_t) (0x2300U + config->bus_id);
         const uint32_t values[] = {
             config->bitrate,
@@ -54,9 +84,8 @@ bool ec_master_configure_adapters(EcMaster* master, const EcAdapterConfig* confi
                         config->slave_id, config->bus_id, index, sub);
                 fprintf(stderr,
                         "Check the EC-to-CAN model and firmware version. If the version "
-                        "is too old or CAN timing SDO is unsupported, set "
-                        "enableAdapterConfig = false in examples/main.c and rebuild "
-                        "before using the adapter.\n");
+                        "is too old or CAN timing SDO is unsupported, remove the timing "
+                        "fields but retain any slot overrides in examples/main.c.\n");
                 return false;
             }
         }

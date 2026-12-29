@@ -16,6 +16,8 @@
 static uint8_t domain_pd[1024];
 static unsigned int pos_calls;
 static unsigned int input_entries = 105;
+static unsigned int output_entries = 105;
+static size_t domain_size = sizeof(domain_pd);
 static uint8_t last_input_entry_bits = 32;
 
 static const unsigned int output_sync = 4;
@@ -59,7 +61,11 @@ int __wrap_ecrt_master_get_pdo(ec_master_t* master, uint16_t slave, uint8_t sync
                                ec_pdo_info_t* info) {
     (void) master;
     (void) slave;
-    *info = (ec_pdo_info_t){.index = 0x1a20, .n_entries = sync == input_sync ? input_entries : 105};
+    *info = (ec_pdo_info_t){.index = 0x1a20,
+                            .n_entries = sync == input_sync ? input_entries : output_entries};
+    if (output_entries == 66) {
+        info->index = sync == input_sync ? 0x1A00 : 0x1600;
+    }
     return pos == 0 ? 0 : -1;
 }
 
@@ -69,6 +75,12 @@ int __wrap_ecrt_master_get_pdo_entry(ec_master_t* master, uint16_t slave, uint8_
     (void) slave;
     (void) pdo;
     *entry = (ec_pdo_entry_info_t){.index = 0x6540, .subindex = 1, .bit_length = 32};
+    if (output_entries == 66) {
+        const uint16_t base = sync == input_sync ? 0x6000 : 0x7000;
+        entry->index = (uint16_t) (base + pos / 33);
+        entry->subindex = (uint8_t) (1 + pos % 33);
+        entry->bit_length = pos % 11 == 0 ? 32 : 8;
+    }
     if (sync == input_sync && (unsigned int) pos + 1 == input_entries) {
         entry->bit_length = last_input_entry_bits;
     }
@@ -124,6 +136,11 @@ uint8_t* __wrap_ecrt_domain_data(const ec_domain_t* domain) {
     return domain_pd;
 }
 
+size_t __wrap_ecrt_domain_size(const ec_domain_t* domain) {
+    (void) domain;
+    return domain_size;
+}
+
 int main(void) {
     EcMaster master;
     CHECK(ec_master_open(&master, "0"));
@@ -150,5 +167,33 @@ int main(void) {
     CHECK(master.layout.slaves[0].format == EC_SLAVE_FORMAT_NONE);
     CHECK(master.slave_configs[0] == NULL && pos_calls == 0);
     ec_master_close(&master);
+
+    input_entries = 66;
+    output_entries = 66;
+    last_input_entry_bits = 7;
+    CHECK(ec_master_open(&master, "0"));
+    CHECK(master.layout.slaves[0].format == EC_SLAVE_FORMAT_NONE && pos_calls == 0);
+    ec_master_close(&master);
+
+    last_input_entry_bits = 8;
+    domain_size = (size_t) input_base + 84;
+    CHECK(ec_master_open(&master, "0"));
+    CHECK(master.layout.slaves[0].format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS_V2);
+    CHECK(pos_calls == 2);
+    CHECK(offsets->out_motor[0].id == (unsigned int) output_base);
+    CHECK(offsets->out_motor[3].id == (unsigned int) output_base + 42);
+    CHECK(offsets->in_motor[5].data[7] == (unsigned int) input_base + 83);
+    master.operational = true;
+    domain_pd[0] = 0xCC;
+    const MotorConfig config = {.busId = 1};
+    const MotorPackMsg packet = {.id = 0x12345, .frame_flags = MOTOR_CAN_FLAG_EFF, .len = 1};
+    CHECK(ec_master_send_packet(&master, &config, 0, &packet));
+    CHECK(domain_pd[0] == 0xCC && domain_pd[1] == 0);
+    CHECK(domain_pd[output_base + 42] == 0x45 && domain_pd[output_base + 43] == 0x23);
+    ec_master_close(&master);
+
+    --domain_size;
+    CHECK(!ec_master_open(&master, "0"));
+    CHECK(!master.initialized && master.master == NULL);
     return 0;
 }
