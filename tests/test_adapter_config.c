@@ -94,6 +94,26 @@ int main(void) {
     }
     CHECK(!ec_master_configure_adapters(NULL, &config, 1));
     CHECK(!ec_master_configure_adapters(&master, NULL, 1));
+    EcAdapterConfig slot = {.slave_id = 1, .bus_id = 2, .slots = 6};
+    CHECK(!ec_master_configure_adapters(&master, &slot, 1));
+    EcSlavePdoLayout* gateway = &master.layout.slaves[1];
+    gateway->gateway = true;
+    gateway->slots[2] = 6;
+    CHECK(ec_master_configure_adapters(&master, &slot, 1));
+    slot.has_slots = true;
+    slot.slots = 0;
+    CHECK(!ec_master_configure_adapters(&master, &slot, 1));
+    gateway->slots[2] = 0;
+    CHECK(ec_master_configure_adapters(&master, &slot, 1));
+    CHECK(!ec_master_configure_adapters(&master, &config, 1));
+    config.has_slots = true;
+    CHECK(!ec_master_configure_adapters(&master, &config, 1));
+    CHECK(calls == 0);
+    gateway->slots[2] = 6;
+    config.slots = 6;
+    CHECK(ec_master_configure_adapters(&master, &config, 1));
+    CHECK(calls == 5 && !bad);
+    calls = 0;
     master.initialized = true;
     CHECK(!ec_master_configure_adapters(&master, &config, 1));
     CHECK(calls == 0);

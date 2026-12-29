@@ -316,6 +316,84 @@ static int test_can_fd_fixed_slot_and_validation(void) {
     return 0;
 }
 
+static int test_gateway_two_cycle_frames(void) {
+    EcMaster master = {0};
+    uint8_t inputs[7 * 14] = {0}, outputs[7 * 14] = {0};
+    prepare_can_master(&master, inputs, outputs, sizeof(outputs));
+    master.has_gateways = true;
+    master.slaves_operational = true;
+    master.layout.slaves[0] = (EcSlavePdoLayout){
+        .format = EC_SLAVE_FORMAT_CAN_FD_8_BUS,
+        .gateway = true,
+        .bus_count = 8,
+        .pdo_size = sizeof(outputs),
+        .slots = {0, 3, 0, 0, 0, 4, 0, 0},
+        .offsets = {0, 0, 42, 42, 42, 42, 98, 98},
+    };
+    CapturedFrames capture = {0};
+    CHECK(capture_cycle(&master, &capture, 1000));
+    const EcCanFrame frame = sample_frame(0x234, MOTOR_CAN_FLAG_FD_MASK, 64);
+    const MotorConfig motor = {.busId = 5};
+    const MotorConfig other = {.busId = 1};
+    const MotorPackMsg command = {.id = 1, .len = 1, .data = {0x55}};
+    uint8_t expected[8 * 14];
+    for (unsigned i = 0; i < 8; ++i) {
+        write_fragment(expected + i * 14, &frame, i);
+    }
+    // CAN1 两拍只有 6 槽，必须在第一片入队前拒绝。
+    CHECK(!ec_master_send_can_frame(&master, 0, 1, &frame));
+    CHECK(master.can_tx_count == 0);
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    // 即使后提交电机命令，也要等整路空闲才发送跨周期帧的首片。
+    CHECK(ec_master_send_packet(&master, &motor, 1, &command));
+    CHECK(capture_cycle(&master, &capture, 1000));
+    const uint8_t* bus = sent + 42;
+    CHECK(!memcmp(bus + 14, &command, 14));
+    CHECK(!bus[5] && !bus[33] && !bus[47] && master.can_tx_count == 1);
+    CHECK(capture_cycle(&master, &capture, 1000));
+    CHECK(!memcmp(bus, expected, 4 * 14));
+    CHECK(master.can_tx_count == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(!ec_master_send_packet(&master, &motor, i, &command));
+    }
+    CHECK(ec_master_send_packet(&master, &other, 0, &command));
+    memcpy(inputs + 42, bus, 4 * 14);
+    CHECK(capture_cycle(&master, &capture, 1000));
+    CHECK(!memcmp(sent, &command, 14));
+    CHECK(!memcmp(bus, expected + 4 * 14, 4 * 14));
+    CHECK(!master.can_tx_count && capture.count == 0);
+    memcpy(inputs + 42, bus, 4 * 14);
+    CHECK(capture_cycle(&master, &capture, 1000));
+    CHECK(capture.count == 1 && capture.buses[0] == 5 && capture.frames[0].len == 64);
+    CHECK(!memcmp(capture.frames[0].data, frame.data, 64));
+    memset(inputs, 0, sizeof(inputs));
+
+    // 48 字节只需保留下一拍的前两槽，剩余两槽仍可显式指定；使用 2 ms 周期。
+    const EcCanFrame partial = sample_frame(0x123, MOTOR_CAN_FLAG_FD_MASK, 48);
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &partial));
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(!ec_master_send_packet(&master, &motor, 1, &command));
+    CHECK(ec_master_send_packet(&master, &motor, 2, &command));
+    now_ns += 2000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(bus[4] == 0x96 && bus[18] == 0xB6 && !memcmp(bus + 28, &command, 14));
+    CHECK(!master.can_tx_count);
+
+    // 达到两倍周期的绝对期限后，丢弃过期尾片，后续完整报文仍按序发出。
+    const EcCanFrame fresh = sample_frame(0x321, MOTOR_CAN_FLAG_FD_MASK, 8);
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &fresh));
+    CHECK(capture_cycle(&master, &capture, 1000));
+    CHECK(!memcmp(bus, expected, 4 * 14) && master.can_tx_count == 2);
+    CHECK(capture_cycle(&master, &capture, 2000));
+    CHECK(bus[0] == 0x21 && bus[1] == 3 && bus[5] == 8 && !memcmp(bus + 6, fresh.data, 8));
+    CHECK(!bus[19] && !bus[33] && !bus[47] && !master.can_tx_count);
+    CHECK(ec_master_send_packet(&master, &motor, 0, &command));
+    CHECK(capture_cycle(&master, &capture, 1000));
+    CHECK(!memcmp(bus, &command, 14));
+    return 0;
+}
+
 static int test_can_fd_reassembly(void) {
     EcMaster master = {0};
     uint8_t inputs[420] = {0};
@@ -406,7 +484,43 @@ static int test_can_fd_reassembly(void) {
     return 0;
 }
 
+static int test_2can_v2_cycle(void) {
+    EcMaster master = {0};
+    master.initialized = true;
+    master.layout.slave_count = 1;
+    CHECK(ec_identify_pdo_layout_sizes(84, 84, &master.layout.slaves[0]));
+    const size_t start = 0;
+    uint8_t input[84] = {0};
+    master.expected_wkc = 3;
+    master.ctx.slavecount = 1;
+    master.ctx.slavelist[1].outputs = output;
+    master.ctx.slavelist[1].inputs = input;
+    master.ctx.slavelist[1].Obytes = 84;
+    master.ctx.slavelist[1].Ibytes = 84;
+    output[84] = 0xCC;
+    CHECK(ec_master_cycle(&master));
+    const MotorConfig config = {.busId = 1};
+    const MotorPackMsg packet = {.id = 0x456, .len = 8, .data = {[7] = 0xA5}};
+    CHECK(ec_master_send_packet(&master, &config, 2, &packet));
+    const EcCanFrame long_frame = {.id = 0x123, .frame_flags = MOTOR_CAN_FLAG_FD_MASK, .len = 16};
+    CHECK(!ec_master_send_can_frame(&master, 0, 1, &long_frame));
+    input[70] = 0xF4;
+    input[71] = 0x03;
+    input[75] = 8;
+    CHECK(ec_master_cycle(&master));
+    CHECK(master.external_devices[0][1].batteries[0].has_state);
+    CHECK(!master.external_devices[0][0].batteries[0].has_state);
+    CHECK(sent[start] == 0 && sent[start + 70] == 0x56 && sent[start + 83] == 0xA5);
+    CHECK(ec_master_cycle(&master));
+    for (size_t i = start; i < start + 84; ++i) {
+        CHECK(sent[i] == 0);
+    }
+    CHECK(output[84] == 0xCC);
+    return 0;
+}
+
 int main(void) {
+    CHECK(test_2can_v2_cycle() == 0);
     CHECK(test_link_recovery() == 0);
     CHECK(test_can_fd_layout_roundtrip(336) == 0);
     CHECK(test_can_fd_layout_roundtrip(420) == 0);
@@ -414,5 +528,6 @@ int main(void) {
     CHECK(test_can_fd_layout_roundtrip(1120) == 0);
     CHECK(test_can_fd_fixed_slot_and_validation() == 0);
     CHECK(test_can_fd_reassembly() == 0);
+    CHECK(test_gateway_two_cycle_frames() == 0);
     return 0;
 }

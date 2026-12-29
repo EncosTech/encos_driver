@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-/** @brief 单路 CAN 时序；从站和总线编号从 0 开始，速率单位 bit/s */
+/** @brief 单路 CAN 启动配置，时序四项可一起省略。从站和总线编号从 0 开始，速率单位 bit/s */
 typedef struct {
     uint16_t slave_id;    /**< 从站编号 */
     uint16_t bus_id;      /**< CAN 通道编号 */
@@ -23,6 +23,8 @@ typedef struct {
     uint32_t dbitrate;    /**< 数据段波特率 */
     double sample_point;  /**< 仲裁段采样点，范围 (0, 1) */
     double dsample_point; /**< 数据段采样点，范围 (0, 1) */
+    int slots;            /**< 8CAN 每路 1～20 槽。关闭通道时须同时设置 has_slots */
+    bool has_slots; /**< 区分显式关闭（true 且 slots=0）和未配置（false 且 slots=0） */
 } EcAdapterConfig;
 
 /** @brief EtherCAT 从站 PDO 格式 */
@@ -33,16 +35,27 @@ typedef enum {
     EC_SLAVE_FORMAT_CAN_FD_8_BUS,          /**< CAN FD，8 路总线 */
     EC_SLAVE_FORMAT_CAN_FD_8_BUS_10_SLOTS, /**< CAN FD，8 路总线，每路 10 槽位 */
     EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS, /**< CAN FD，3 路总线，每路 10 槽位 */
+    EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS_V2,  /**< Classic CAN，2 路总线，84 字节无头布局 */
 } EcSlaveFormat;
 
 /** @brief 单个从站的 PDO 布局信息 */
 typedef struct {
     EcSlaveFormat format; /**< 格式类型 */
     size_t bus_count;     /**< 总线数量 */
-    size_t slots_per_bus; /**< 每路总线槽位数 */
+    size_t slots_per_bus; /**< 每路槽位相同时的槽数，非均匀时为 0 */
     size_t pdo_size;      /**< PDO 字节数 */
     size_t motor_offset;  /**< 电机数据偏移量 */
+    bool gateway;         /**< 由 8CAN 身份和 SDO 分配表确认的布局 */
+    bool uses_blocks;     /**< 使用旧版连续分块映射 */
+    uint8_t slots[8];     /**< 8CAN 各物理通道槽数，0 表示禁用 */
+    size_t offsets[8];    /**< 8CAN 各物理通道的 PDO 字节偏移 */
 } EcSlavePdoLayout;
+
+/** @brief 按物理通道读取实际槽数，禁用或无效通道返回 0。 */
+size_t ec_bus_slots(const EcSlavePdoLayout* layout, size_t bus);
+
+/** @brief 按物理通道读取 PDO 起始字节偏移，访问前应先验证槽位。 */
+size_t ec_bus_offset(const EcSlavePdoLayout* layout, size_t bus);
 
 /** @brief 整个主站的布局表 */
 typedef struct {
@@ -81,6 +94,7 @@ typedef struct {
     EcCanFrame frame;
     uint16_t slave_id;
     uint16_t bus_id;
+    uint64_t tail_deadline_ns; /**< 非零表示本帧只剩下一周期的尾片 */
 } EcCanTxEntry;
 
 /** @brief SOEM EtherCAT 主站句柄 */
@@ -88,12 +102,18 @@ typedef struct {
     ecx_contextt ctx;                            /**< SOEM 上下文 */
     EcLayoutTable layout;                        /**< 布局表 */
     ExternalDeviceState external_devices[16][8]; /**< 各从站总线的外设状态 */
-    uint8_t io_map[4096];                        /**< IO 映射缓冲区 */
-    int expected_wkc;                            /**< 期望的工作计数器 */
-    int last_wkc;                                /**< 上次工作计数器 */
-    bool operational;                            /**< 全部从站已进入 OP 且 WKC 有效 */
-    unsigned int wkc_error_count;                /**< 当前 100 周期窗口内的坏 WKC 次数 */
-    unsigned int wkc_error_iteration;            /**< 当前错误统计窗口的周期数 */
+    uint8_t io_map[16 * (2 * 8 * 20 * 14 + 3)]; /**< 双向最大布局、邮箱状态和字节对齐 */
+    EcAdapterConfig configs[16 * 8]; /**< 重连时重放启动参数，不引用调用者的临时数组 */
+    size_t config_count;
+    uint32_t identities[16][5]; /**< 厂商、产品、版本、序列号和 8CAN 输入 SM 地址 */
+    bool has_gateways;
+    bool remap_required;
+    int confirmed_wkc;            /**< 进入 OP 后包含邮箱独立分段的实测下限 */
+    int expected_wkc;             /**< 期望的工作计数器 */
+    int last_wkc;                 /**< 上次工作计数器 */
+    bool operational;             /**< 全部从站已进入 OP 且 WKC 有效 */
+    unsigned int wkc_error_count; /**< 8CAN 连续坏 WKC 次数，其他网络按 100 周期窗口计数 */
+    unsigned int wkc_error_iteration; /**< 当前错误统计窗口的周期数 */
     bool slaves_operational;      /**< 最近一次实际读取的从站状态是否全部为 OP */
     uint64_t next_state_check_ns; /**< 下次状态检查的单调时钟时间 */
     bool initialized;             /**< 是否已初始化 */
@@ -103,7 +123,7 @@ typedef struct {
 } EcMaster;
 
 /**
- * @brief 根据输出 PDO 字节数识别既有从站布局
+ * @brief 根据输出 PDO 字节数识别既有从站布局，84 和 420 字节布局请使用双向接口
  * @param[in] obytes 输出 PDO 字节数
  * @param[out] layout 布局信息输出
  * @return 识别成功返回 true，不支持返回 false
@@ -111,7 +131,7 @@ typedef struct {
 bool ec_identify_pdo_layout(size_t obytes, EcSlavePdoLayout* layout);
 
 /**
- * @brief 根据双向 PDO 字节数识别从站布局，420 字节布局要求双向尺寸一致
+ * @brief 根据双向 PDO 字节数识别从站布局，2CAN 和 420 字节布局要求双向尺寸一致
  * @param[in] obytes 输出 PDO 字节数
  * @param[in] ibytes 输入 PDO 字节数
  * @param[out] layout 布局信息输出
@@ -172,10 +192,10 @@ bool ec_read_motor_packet(const uint8_t* slave_input, const EcSlavePdoLayout* la
 bool ec_master_open(EcMaster* master, const char* ifname);
 
 /**
- * @brief 打开主站并在开始 PDO 通信前配置 CAN 时序
+ * @brief 打开主站，配置 8CAN 槽位和可选 CAN 时序
  * @param master 主站句柄
  * @param interface_name SOEM 网卡名或 IgH 主站编号
- * @param configs 配置数组；数量为零时可为 NULL，保持固件原配置
+ * @param configs 配置数组；数量为零可传 NULL，动态 8CAN 未指定通道默认 10 槽，时序不变
  * @param count 配置项数量
  * @return 初始化及配置成功返回 true
  */
@@ -210,12 +230,12 @@ bool ec_master_send_packet(EcMaster* master, const MotorConfig* config, uint16_t
                            const MotorPackMsg* packet);
 
 /**
- * @brief 按总线 FIFO 提交完整 CAN 报文，每帧在同一 PDO 周期发送全部分片
+ * @brief 按总线 FIFO 提交完整 CAN 报文，8CAN 单拍放不下时最多连续发送两拍
  * @param[in,out] master 主站句柄
  * @param[in] slave_id 从站编号
  * @param[in] bus_id 总线编号
  * @param[in] frame 长度为 1～64 字节的报文，超过 8 字节需要 FD 标志
- * @return 就绪且成功入队返回 true，参数无效、非 CAN FD PDO 布局或队列已满返回 false
+ * @return 就绪且成功入队返回 true，参数无效、非 CAN FD PDO 布局、容量不足或队列已满返回 false
  */
 bool ec_master_send_can_frame(EcMaster* master, uint16_t slave_id, uint16_t bus_id,
                               const EcCanFrame* frame);

@@ -20,6 +20,7 @@ endif()
 
 add_library(example_soem_core STATIC
     src/adapter_config.c
+    src/gateway_pdo.c
     src/can_fd_pdo.c
     src/demo_timing.c
     src/external_device.c
@@ -39,6 +40,10 @@ add_executable(example_soem_demo examples/main.c)
 target_link_libraries(example_soem_demo PRIVATE example_soem_core)
 
 if(BUILD_TESTING)
+    add_executable(example_soem_gateway_tests tests/test_gateway_pdo.c)
+    target_link_libraries(example_soem_gateway_tests PRIVATE example_soem_core)
+    add_test(NAME example_soem_gateway_tests COMMAND example_soem_gateway_tests)
+
     add_executable(example_soem_tests tests/test_core.c)
     target_link_libraries(example_soem_tests PRIVATE example_soem_core)
     add_test(NAME example_soem_tests COMMAND example_soem_tests)
@@ -85,4 +90,13 @@ if(BUILD_TESTING)
     target_link_options(example_soem_demo_startup_tests PRIVATE "-Wl,--wrap=ec_master_close")
     target_link_options(example_soem_demo_startup_tests PRIVATE "-Wl,--wrap=demo_wait_until_next_cycle")
     add_test(NAME example_soem_demo_startup_tests COMMAND example_soem_demo_startup_tests)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(example_soem_mapping_tests tests/test_soem_mapping.c)
+    target_link_libraries(example_soem_mapping_tests PRIVATE example_soem_core)
+    foreach(symbol ecx_setupnic ecx_closenic ecx_srconfirm ecx_outframe_red ecx_waitinframe)
+        target_link_options(example_soem_mapping_tests PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+    add_test(NAME example_soem_mapping_tests COMMAND example_soem_mapping_tests)
 endif()

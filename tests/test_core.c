@@ -1,7 +1,8 @@
-#include <stdio.h>
-#include <string.h>
 // SPDX-FileCopyrightText: 2026 Encos
 // SPDX-License-Identifier: MIT
+
+#include <stdio.h>
+#include <string.h>
 
 #include "example_soem/demo_timing.h"
 #include "example_soem/ethercat_layer.h"
@@ -54,6 +55,48 @@ static int test_pdo_identification(void) {
     CHECK(ec_motor_slot_offset(&layout, 2, 9) + sizeof(MotorPackMsg) == 420);
 
     CHECK(!ec_identify_pdo_layout(340, &layout));
+    return 0;
+}
+
+static int test_headerless_2can(void) {
+    EcSlavePdoLayout layout;
+    CHECK(!ec_identify_pdo_layout(84, &layout));
+    CHECK(!ec_identify_pdo_layout_sizes(84, 86, &layout));
+    CHECK(!ec_identify_pdo_layout_sizes(86, 84, &layout));
+    CHECK(!ec_identify_pdo_layout_sizes(86, 0, &layout));
+    CHECK(!ec_identify_pdo_layout_sizes(84, 0, &layout));
+    CHECK(layout.format == EC_SLAVE_FORMAT_NONE && layout.bus_count == 0);
+    CHECK(ec_identify_pdo_layout_sizes(84, 84, &layout));
+    CHECK(layout.format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS_V2);
+    CHECK(layout.bus_count == 2 && layout.slots_per_bus == 3);
+    CHECK(layout.pdo_size == 84 && layout.motor_offset == 0);
+    EcSlavePdoLayout legacy;
+    CHECK(ec_identify_pdo_layout_sizes(86, 86, &legacy));
+    uint8_t old[86] = {0};
+    uint8_t raw[85] = {[84] = 0xCC};
+    MotorPackMsg packet = {.id = 0x12345, .frame_flags = MOTOR_CAN_FLAG_EFF, .len = 8};
+    MotorPackMsg received = {0};
+    CHECK(!ec_read_motor_packet(raw, &layout, 0, 0, &received));
+    for (uint16_t i = 0; i < 6; ++i) {
+        const uint16_t bus = i / 3;
+        const uint16_t slot = i % 3;
+        packet.data[7] = (uint8_t) (0xA0 + i);
+        CHECK(ec_motor_slot_offset(&layout, bus, slot) == (size_t) i * 14);
+        CHECK(ec_write_motor_packet(raw, &layout, bus, slot, &packet));
+        CHECK(ec_write_motor_packet(old, &legacy, bus, slot, &packet));
+        CHECK(ec_read_motor_packet(raw, &layout, bus, slot, &received));
+        CHECK(received.id == packet.id && received.frame_flags == MOTOR_CAN_FLAG_EFF);
+        CHECK(received.len == 8 && received.data[7] == packet.data[7]);
+    }
+    CHECK(old[0] == 6 && old[1] == 1 && memcmp(raw, old + 2, 84) == 0);
+    CHECK(raw[0] == 0x45 && raw[1] == 0x23 && raw[42] == 0x45);
+    CHECK(raw[83] == 0xA5 && raw[84] == 0xCC);
+    CHECK(!ec_write_motor_packet(raw, &layout, 1, 3, &packet));
+    CHECK(!ec_write_motor_packet(raw, &layout, 2, 0, &packet));
+    packet.len = 9;
+    CHECK(!ec_write_motor_packet(raw, &layout, 1, 2, &packet));
+    raw[75] = 9;
+    CHECK(!ec_read_motor_packet(raw, &layout, 1, 2, &received));
     return 0;
 }
 
@@ -218,6 +261,7 @@ static int test_external_device_routing_and_decode(void) {
 int main(void) {
     CHECK(sizeof(MotorPackMsg) == 14);
     CHECK(test_pdo_identification() == 0);
+    CHECK(test_headerless_2can() == 0);
     CHECK(test_validate_and_offset() == 0);
     CHECK(test_write_packet_offset() == 0);
     CHECK(test_motor_packet_keeps_single_slot() == 0);

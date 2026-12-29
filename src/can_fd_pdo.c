@@ -3,6 +3,7 @@
 
 #include "can_fd_pdo.h"
 
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -12,6 +13,21 @@ enum {
     EC_CAN_FRAGMENT_FLAG = 0x10,
     EC_CAN_FRAGMENT_INDEX_SHIFT = 5,
 };
+
+size_t ec_bus_slots(const EcSlavePdoLayout* layout, size_t bus) {
+    if (!layout || bus >= layout->bus_count || bus >= 8) {
+        return 0;
+    }
+    return layout->gateway ? layout->slots[bus] : layout->slots_per_bus;
+}
+
+size_t ec_bus_offset(const EcSlavePdoLayout* layout, size_t bus) {
+    if (!layout || bus >= layout->bus_count || bus >= 8) {
+        return SIZE_MAX;
+    }
+    return layout->gateway ? layout->offsets[bus]
+                           : layout->motor_offset + bus * layout->slots_per_bus * EC_CAN_SLOT_SIZE;
+}
 
 bool ec_is_can_fd_layout(const EcSlavePdoLayout* layout) {
     return layout->format == EC_SLAVE_FORMAT_CAN_FD_3_BUS ||
@@ -30,7 +46,7 @@ bool ec_can_fd_frame_is_valid(const EcCanFrame* frame) {
                : !(frame->frame_flags & MOTOR_CAN_FLAG_FD_BIT2));
 }
 
-static size_t slots_for_length(size_t len) {
+size_t ec_can_slots_for_length(size_t len) {
     return (len + EC_CAN_SLOT_PAYLOAD_SIZE - 1) / EC_CAN_SLOT_PAYLOAD_SIZE;
 }
 
@@ -39,7 +55,7 @@ static size_t fragment_length(size_t remaining) {
 }
 
 void ec_can_fd_write_frame(uint8_t* first_slot, const EcCanFrame* frame) {
-    const size_t count = slots_for_length(frame->len);
+    const size_t count = ec_can_slots_for_length(frame->len);
     for (size_t index = 0; index < count; ++index) {
         uint8_t* slot = first_slot + index * EC_CAN_SLOT_SIZE;
         memset(slot, 0, EC_CAN_SLOT_SIZE);
@@ -61,9 +77,32 @@ void ec_can_fd_write_frame(uint8_t* first_slot, const EcCanFrame* frame) {
     }
 }
 
-bool ec_can_fd_insert_frame(uint8_t* bus_output, size_t slots, size_t* next,
-                            const EcCanFrame* frame) {
-    const size_t count = slots_for_length(frame->len);
+bool ec_can_fd_slot_reserved(const EcMaster* master, uint16_t slave, uint16_t bus, size_t slot) {
+    const size_t capacity = ec_bus_slots(&master->layout.slaves[slave], bus);
+    if (capacity >= 8) {
+        return false;
+    }
+    for (size_t i = 0; i < master->can_tx_count; ++i) {
+        const EcCanTxEntry* entry = &master->can_tx[i];
+        if (entry->tail_deadline_ns && entry->slave_id == slave && entry->bus_id == bus &&
+            slot + capacity < ec_can_slots_for_length(entry->frame.len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ec_can_fd_insert_frame(uint8_t* bus_output, size_t slots, size_t* next, EcCanTxEntry* entry,
+                            uint64_t now_ns, uint32_t period_us) {
+    const size_t count = ec_can_slots_for_length(entry->frame.len);
+    const bool tail = entry->tail_deadline_ns != 0;
+    if (tail && (!now_ns || now_ns >= entry->tail_deadline_ns)) {
+        fprintf(stderr, "Expired CAN FD continuation on slave %u CAN%u.\n", entry->slave_id,
+                entry->bus_id);
+        return true;
+    }
+    // 单拍放不下的帧须等整路空闲再发首片，下一拍的前几个槽专给尾片。
+    const size_t needed = count <= slots ? count : (tail ? count - slots : slots);
     size_t available = 0;
     for (size_t i = *next; i < slots; ++i) {
         if (bus_output[i * EC_CAN_SLOT_SIZE + EC_CAN_LENGTH_OFFSET] == 0) {
@@ -71,11 +110,26 @@ bool ec_can_fd_insert_frame(uint8_t* bus_output, size_t slots, size_t* next,
         } else {
             available = 0;
         }
-        if (available == count) {
-            ec_can_fd_write_frame(bus_output + (i + 1 - count) * EC_CAN_SLOT_SIZE, frame);
-            *next = i + 1;
+        if (available != needed) {
+            continue;
+        }
+        uint8_t* first = bus_output + (i + 1 - needed) * EC_CAN_SLOT_SIZE;
+        *next = i + 1;
+        if (count <= slots) {
+            ec_can_fd_write_frame(first, &entry->frame);
             return true;
         }
+        if (!now_ns) {
+            return false;
+        }
+        uint8_t raw[8 * EC_CAN_SLOT_SIZE];
+        ec_can_fd_write_frame(raw, &entry->frame);
+        memcpy(first, raw + (tail ? slots * EC_CAN_SLOT_SIZE : 0), needed * EC_CAN_SLOT_SIZE);
+        if (tail) {
+            return true;
+        }
+        entry->tail_deadline_ns = now_ns + (uint64_t) period_us * 2000U;
+        return false;
     }
     *next = slots;
     return false;
@@ -139,7 +193,7 @@ bool ec_can_fd_receive_slot(const uint8_t* slot, bool legacy_short_slots,
         }
     }
 
-    const size_t count = slots_for_length(frame->len);
+    const size_t count = ec_can_slots_for_length(frame->len);
     const unsigned int index = slot[EC_CAN_FLAGS_OFFSET] >> EC_CAN_FRAGMENT_INDEX_SHIFT;
     if (index >= count) {
         if (matching != NULL) {
