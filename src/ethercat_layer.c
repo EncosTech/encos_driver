@@ -9,7 +9,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "adapter_config.h"
 #include "can_fd_pdo.h"
+#include "igh_gateway.h"
 
 enum {
     EC_CLASSIC_CAN_2_BUS_SIZE = 86,
@@ -62,7 +64,8 @@ static size_t layout_slot_count(const EcSlavePdoLayout* layout) {
     if (layout == NULL) {
         return 0;
     }
-    return layout->bus_count * layout->slots_per_bus;
+    return layout->gateway ? layout->pdo_size / EC_CAN_SLOT_SIZE
+                           : layout->bus_count * layout->slots_per_bus;
 }
 
 /**
@@ -132,7 +135,7 @@ bool ec_identify_pdo_layout_sizes(size_t obytes, size_t ibytes, EcSlavePdoLayout
  */
 bool ec_validate_target(const EcLayoutTable* table, uint16_t slave_id, uint16_t bus_id,
                         uint16_t slot) {
-    if (table == NULL || slave_id >= table->slave_count) {
+    if (table == NULL || slave_id >= table->slave_count || slave_id >= EC_MAX_LAYOUT_SLAVES) {
         return false;
     }
 
@@ -140,7 +143,7 @@ bool ec_validate_target(const EcLayoutTable* table, uint16_t slave_id, uint16_t 
     if (layout->format == EC_SLAVE_FORMAT_NONE) {
         return false;
     }
-    if (bus_id >= layout->bus_count || slot >= layout->slots_per_bus) {
+    if (slot >= ec_bus_slots(layout, bus_id)) {
         return false;
     }
 
@@ -155,12 +158,10 @@ bool ec_validate_target(const EcLayoutTable* table, uint16_t slave_id, uint16_t 
  * @return 字节偏移量
  */
 size_t ec_motor_slot_offset(const EcSlavePdoLayout* layout, uint16_t bus_id, uint16_t slot) {
-    if (layout == NULL) {
-        return 0;
+    if (slot >= ec_bus_slots(layout, bus_id)) {
+        return SIZE_MAX;
     }
-
-    const size_t motor_index = ((size_t) bus_id * layout->slots_per_bus) + slot;
-    return layout->motor_offset + (motor_index * EC_CAN_SLOT_SIZE);
+    return ec_bus_offset(layout, bus_id) + slot * EC_CAN_SLOT_SIZE;
 }
 
 static uint32_t read_slot_id(const uint8_t* bytes) {
@@ -183,7 +184,7 @@ static bool pack_motor_slot(uint8_t* raw, const EcSlavePdoLayout* layout,
             .len = packet->len,
         };
         if (frame.len == 0 ||
-            (layout->format == EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS &&
+            ((layout->gateway || layout->format == EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS) &&
              (frame.frame_flags != packet->frame_flags || !ec_can_fd_frame_is_valid(&frame)))) {
             return false;
         }
@@ -224,7 +225,7 @@ bool ec_write_motor_packet(uint8_t* slave_output, const EcSlavePdoLayout* layout
     if (slave_output == NULL || layout == NULL || packet == NULL) {
         return false;
     }
-    if (bus_id >= layout->bus_count || slot >= layout->slots_per_bus) {
+    if (slot >= ec_bus_slots(layout, bus_id)) {
         return false;
     }
 
@@ -261,7 +262,7 @@ bool ec_read_motor_packet(const uint8_t* slave_input, const EcSlavePdoLayout* la
     if (slave_input == NULL || layout == NULL || packet == NULL) {
         return false;
     }
-    if (bus_id >= layout->bus_count || slot >= layout->slots_per_bus) {
+    if (slot >= ec_bus_slots(layout, bus_id)) {
         return false;
     }
 
@@ -273,7 +274,8 @@ bool ec_read_motor_packet(const uint8_t* slave_input, const EcSlavePdoLayout* la
     const uint8_t* raw = slave_input + offset;
     if (ec_is_can_fd_layout(layout)) {
         EcCanFrame frame;
-        const bool legacy = layout->format != EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS;
+        const bool legacy =
+            !layout->gateway && layout->format != EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS;
         if (!ec_can_fd_read_slot(raw, legacy, &frame) || frame.len > EC_CAN_SLOT_PAYLOAD_SIZE) {
             return false;
         }
@@ -410,7 +412,8 @@ static bool find_420_byte_syncs(ec_master_t* master, uint16_t slave, uint8_t syn
  * @param[in,out] master 主站句柄
  * @return 成功返回 true，失败返回 false
  */
-static bool configure_layouts(EcMaster* master) {
+static bool configure_layouts(EcMaster* master, const EcAdapterConfig* configs, size_t count,
+                              EcGatewayPlan* plans) {
     ec_master_info_t master_info = {0};
     if (ecrt_master(master->master, &master_info) != 0) {
         fprintf(stderr, "Failed to query IGH master info.\n");
@@ -437,6 +440,13 @@ static bool configure_layouts(EcMaster* master) {
         master->vendor_ids[slave] = slave_info.vendor_id;
         master->product_codes[slave] = slave_info.product_code;
 
+        if (ec_is_gateway(slave_info.vendor_id, slave_info.product_code)) {
+            if (!igh_discover_gateway(master, (uint16_t) slave, &slave_info, configs, count,
+                                      &plans[slave])) {
+                return false;
+            }
+            continue;
+        }
         size_t obytes =
             detect_output_bytes(master->master, (uint16_t) slave, (uint8_t) slave_info.sync_count);
         if (obytes == EC_CLASSIC_CAN_8_BUS_MAPPED_SIZE || obytes == EC_CLASSIC_CAN_8_BUS_SIZE) {
@@ -450,13 +460,8 @@ static bool configure_layouts(EcMaster* master) {
                                 &master->offsets[slave])) {
             ibytes = EC_CAN_FD_3_BUS_10_SLOTS_SIZE;
         }
-        if (ec_identify_pdo_layout_sizes(obytes, ibytes, layout)) {
-            printf("slaveId=%zu ighSlave=%zu format=%s busCount=%zu slotsPerBus=%zu pdo=%zu\n",
-                   slave, slave, format_name(layout->format), layout->bus_count,
-                   layout->slots_per_bus, layout->pdo_size);
-        } else {
-            printf("slaveId=%zu ighSlave=%zu unsupported pdo output bytes=%zu\n", slave, slave,
-                   obytes);
+        if (obytes != EC_CAN_FD_8_BUS_SIZE && obytes != EC_CAN_FD_8_BUS_10_SLOTS_SIZE) {
+            (void) ec_identify_pdo_layout_sizes(obytes, ibytes, layout);
         }
     }
 
@@ -655,7 +660,7 @@ static bool configure_420_byte_slave(EcMaster* master, ec_slave_config_t* config
  * @param[in,out] master 主站句柄
  * @return 成功返回 true，失败返回 false
  */
-static bool configure_domain_entries(EcMaster* master) {
+static bool configure_domain_entries(EcMaster* master, const EcGatewayPlan* plans) {
     ec_pdo_entry_reg_t* regs = calloc((size_t) EC_MAX_DOMAIN_REGS + 1U, sizeof(ec_pdo_entry_reg_t));
     if (regs == NULL) {
         fprintf(stderr, "Failed to allocate PDO registration table.\n");
@@ -680,7 +685,16 @@ static bool configure_domain_entries(EcMaster* master) {
         }
 
         master->slave_configs[slave] = slave_config;
-        if (layout->format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS) {
+        if (layout->gateway) {
+            int output, input;
+            ok = igh_register_gateway(master, (uint16_t) slave, plans[slave].pending, &output,
+                                      &input);
+            if (ok) {
+                const size_t slots = layout_slot_count(layout);
+                fill_slot_offsets(master->offsets[slave].out_motor, (unsigned) output, slots);
+                fill_slot_offsets(master->offsets[slave].in_motor, (unsigned) input, slots);
+            }
+        } else if (layout->format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS) {
             ok = configure_classic_slave(master, slave_config, regs, &reg_count, slave,
                                          EC_CLASSIC_CAN_2_BUS_SLOTS);
         } else if (layout->format == EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS) {
@@ -748,7 +762,8 @@ bool ec_master_open(EcMaster* master, const char* master_index_text) {
 bool ec_master_open_with_configs(EcMaster* master, const char* master_index_text,
                                  const EcAdapterConfig* configs, size_t count,
                                  const EcMasterOptions* options) {
-    if (master == NULL || master_index_text == NULL) {
+    if (master == NULL || master_index_text == NULL || count > EC_MAX_LAYOUT_SLAVES * 8 ||
+        (count && !configs)) {
         return false;
     }
     const EcMasterOptions default_options = {.sync_mode = EC_SYNC_SM,
@@ -787,7 +802,9 @@ bool ec_master_open_with_configs(EcMaster* master, const char* master_index_text
         return false;
     }
 
-    if (!configure_layouts(master)) {
+    EcGatewayPlan plans[EC_MAX_LAYOUT_SLAVES] = {0};
+    if (!configure_layouts(master, configs, count, plans) ||
+        !ec_validate_adapter_configs(&master->layout, configs, count)) {
         ec_master_close(master);
         return false;
     }
@@ -799,7 +816,7 @@ bool ec_master_open_with_configs(EcMaster* master, const char* master_index_text
         return false;
     }
 
-    if (!configure_domain_entries(master)) {
+    if (!configure_domain_entries(master, plans)) {
         ec_master_close(master);
         return false;
     }
@@ -810,6 +827,10 @@ bool ec_master_open_with_configs(EcMaster* master, const char* master_index_text
         return false;
     }
 
+    if (!igh_apply_gateways(master, plans)) {
+        ec_master_close(master);
+        return false;
+    }
     if (ecrt_master_activate(master->master) != 0) {
         fprintf(stderr, "ecrt_master_activate failed.\n");
         ec_master_close(master);
@@ -823,6 +844,19 @@ bool ec_master_open_with_configs(EcMaster* master, const char* master_index_text
         return false;
     }
 
+    const size_t domain_size = ecrt_domain_size(master->domain);
+    for (size_t slave = 0; slave < master->layout.slave_count; ++slave) {
+        const EcSlavePdoLayout* layout = &master->layout.slaves[slave];
+        const EcSlaveOffsets* offsets = &master->offsets[slave];
+        if ((layout->gateway || layout->format == EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS) &&
+            (domain_size < layout->pdo_size ||
+             offsets->out_motor[0].id > domain_size - layout->pdo_size ||
+             offsets->in_motor[0].id > domain_size - layout->pdo_size)) {
+            fprintf(stderr, "IGH slave %zu PDO exceeds domain bounds.\n", slave);
+            ec_master_close(master);
+            return false;
+        }
+    }
     master->initialized = true;
     return true;
 }
@@ -872,7 +906,10 @@ bool ec_master_send_can_frame(EcMaster* master, uint16_t slave_id, uint16_t bus_
     if (master == NULL || frame == NULL || !master->initialized || !master->operational ||
         !ec_validate_target(&master->layout, slave_id, bus_id, 0) ||
         !ec_is_can_fd_layout(&master->layout.slaves[slave_id]) ||
-        !ec_can_fd_frame_is_valid(frame) || master->can_tx_count >= EC_CAN_TX_QUEUE_CAPACITY) {
+        !ec_can_fd_frame_is_valid(frame) ||
+        ec_can_slots_for_length(frame->len) >
+            2 * ec_bus_slots(&master->layout.slaves[slave_id], bus_id) ||
+        master->can_tx_count >= EC_CAN_TX_QUEUE_CAPACITY) {
         return false;
     }
     master->can_tx[master->can_tx_count++] =
@@ -897,18 +934,23 @@ bool ec_master_send_packet(EcMaster* master, const MotorConfig* config, uint16_t
     if (!master->operational) {
         return false;
     }
-    if (!ec_validate_target(&master->layout, config->slaveId, config->busId, slot)) {
+    if (!ec_validate_target(&master->layout, config->slaveId, config->busId, slot) ||
+        ec_can_fd_slot_reserved(master, config->slaveId, config->busId, slot)) {
         fprintf(stderr, "Invalid target: slaveId=%u busId=%u slot=%u\n", config->slaveId,
                 config->busId, slot);
         return false;
     }
 
     const EcSlavePdoLayout* layout = &master->layout.slaves[config->slaveId];
+    if (layout->gateway) {
+        return ec_write_motor_packet(master->gateway_output[config->slaveId], layout, config->busId,
+                                     slot, packet);
+    }
     uint8_t raw[EC_CAN_SLOT_SIZE];
     if (!pack_motor_slot(raw, layout, packet)) {
         return false;
     }
-    const size_t motor_slot = ((size_t) config->busId * layout->slots_per_bus) + slot;
+    const size_t motor_slot = ec_motor_slot_offset(layout, config->busId, slot) / EC_CAN_SLOT_SIZE;
     EcSlaveOffsets* slave_offsets = &master->offsets[config->slaveId];
 
     if (layout->format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS) {
@@ -940,15 +982,24 @@ static size_t find_empty_run(const EcMaster* master, const EcMotorOffsets* offse
     return limit;
 }
 
-static void flush_can_output(EcMaster* master) {
+static void flush_can_output(EcMaster* master, uint64_t now_ns, uint32_t period_us) {
     size_t next_slot[16][8] = {0};
     size_t remaining = 0;
     for (size_t i = 0; i < master->can_tx_count; ++i) {
-        const EcCanTxEntry* entry = &master->can_tx[i];
+        EcCanTxEntry* entry = &master->can_tx[i];
         const size_t slave = entry->slave_id;
         const size_t bus = entry->bus_id;
-        const size_t limit = master->layout.slaves[slave].slots_per_bus;
-        const EcMotorOffsets* offsets = master->offsets[slave].out_motor + bus * limit;
+        const EcSlavePdoLayout* layout = &master->layout.slaves[slave];
+        const size_t limit = ec_bus_slots(layout, bus);
+        const EcMotorOffsets* offsets =
+            master->offsets[slave].out_motor + ec_bus_offset(layout, bus) / EC_CAN_SLOT_SIZE;
+        if (layout->gateway) {
+            if (!ec_can_fd_insert_frame(master->domain_pd + offsets[0].id, limit,
+                                        &next_slot[slave][bus], entry, now_ns, period_us)) {
+                master->can_tx[remaining++] = *entry;
+            }
+            continue;
+        }
         const size_t count = ec_can_slots_for_length(entry->frame.len);
         const size_t slot = find_empty_run(master, offsets, next_slot[slave][bus], limit, count);
         if (slot == limit) {
@@ -975,23 +1026,14 @@ static uint64_t monotonic_now_ns(void) {
     return (uint64_t) now.tv_sec * 1000000000U + (uint64_t) now.tv_nsec;
 }
 
-static void process_motor_packet(EcMaster* master, uint16_t slave, uint16_t bus, uint16_t slot,
-                                 const MotorPackMsg* packet) {
-    if (external_device_process_packet(&master->external_devices[slave][bus], packet) ==
-        EXTERNAL_DEVICE_FRAME_MOTOR) {
-        printf("rx slaveId=%u busId=%u slot=%u ", slave, bus, slot);
-        motor_print_received_packet(packet, 30.0f);
-    }
-}
-
-static void deliver_can_frame(EcMaster* master, uint16_t slave, uint16_t bus, uint16_t slot,
+static void deliver_can_frame(EcMaster* master, uint16_t slave, uint16_t bus,
                               const EcCanFrame* frame, EcCanFrameHandler handler, void* user_data) {
     if (handler != NULL) {
         handler(slave, bus, frame, user_data);
     }
     if (frame->len <= EC_CAN_SLOT_PAYLOAD_SIZE) {
         const MotorPackMsg packet = to_motor_packet(frame);
-        process_motor_packet(master, slave, bus, slot, &packet);
+        external_device_process_packet(&master->external_devices[slave][bus], &packet);
     }
 }
 
@@ -1007,6 +1049,11 @@ static void clear_outputs(EcMaster* master) {
         }
 
         EcSlaveOffsets* offsets = &master->offsets[slave];
+        if (layout->gateway) {
+            memset(master->gateway_output[slave], 0, layout->pdo_size);
+            memset(master->domain_pd + offsets->out_motor[0].id, 0, layout->pdo_size);
+            continue;
+        }
         if (layout->format == EC_SLAVE_FORMAT_CLASSIC_CAN_2_BUS) {
             EC_WRITE_U8(master->domain_pd + offsets->out_motor_num, 0);
             EC_WRITE_U8(master->domain_pd + offsets->out_can_ide, 0);
@@ -1020,28 +1067,17 @@ static void clear_outputs(EcMaster* master) {
 }
 
 /**
- * @brief 检查并打印主站和域的状态变化
+ * @brief 更新主站和域的状态
  * @param[in,out] master 主站句柄
  */
 static void check_states(EcMaster* master) {
     ec_domain_state_t domain_state = {0};
     ecrt_domain_state(master->domain, &domain_state);
-    if (domain_state.working_counter != master->domain_state.working_counter ||
-        domain_state.wc_state != master->domain_state.wc_state) {
-        printf("IGH domain wc=%u state=%u\n", domain_state.working_counter,
-               (unsigned int) domain_state.wc_state);
-    }
     master->domain_state = domain_state;
     master->last_working_counter = domain_state.working_counter;
 
     ec_master_state_t master_state = {0};
     ecrt_master_state(master->master, &master_state);
-    if (master_state.slaves_responding != master->master_state.slaves_responding ||
-        master_state.al_states != master->master_state.al_states ||
-        master_state.link_up != master->master_state.link_up) {
-        printf("IGH master slaves=%u al=0x%02x link=%u\n", master_state.slaves_responding,
-               (unsigned int) master_state.al_states, (unsigned int) master_state.link_up);
-    }
     master->master_state = master_state;
 }
 
@@ -1058,7 +1094,6 @@ static void update_link(EcMaster* master, bool all_operational, bool valid_wkc) 
         ++master->wkc_error_iteration;
         if (!valid_wkc) {
             ++master->wkc_error_count;
-            fprintf(stderr, "Bad WKC during normal operation.\n");
             if (master->wkc_error_count >= 20) {
                 master->operational = false;
             }
@@ -1067,10 +1102,8 @@ static void update_link(EcMaster* master, bool all_operational, bool valid_wkc) 
         master->operational = true;
         master->wkc_error_count = 0;
         master->wkc_error_iteration = 0;
-        fprintf(stderr, "EtherCAT recovered: all slaves OPERATIONAL with valid WKC.\n");
     }
     if (was_operational && !master->operational) {
-        fprintf(stderr, "EtherCAT link degraded; continuing empty PDO exchange and recovery.\n");
         memset(master->external_devices, 0, sizeof(master->external_devices));
     }
 }
@@ -1125,12 +1158,10 @@ bool ec_master_cycle_with_can_handler(EcMaster* master, uint32_t cycle_period_us
         const bool slaves_ok = ecrt_master_sync_slave_clocks(master->master) == 0;
         const bool sync_ok = reference_ok && slaves_ok;
         all_operational = all_operational && sync_ok;
-        if (!sync_ok && !master->dc_sync_failed) {
-            fprintf(stderr,
-                    "DC synchronization failed (application time=%d, reference=%d, slaves=%d).\n",
-                    time_ok, reference_ok, slaves_ok);
-        }
         master->dc_sync_failed = !sync_ok;
+    }
+    if (master->check_count) {
+        all_operational = igh_gateways_ready(master, all_operational && valid_wkc);
     }
     const bool was_operational = master->operational;
     update_link(master, all_operational, valid_wkc);
@@ -1159,15 +1190,17 @@ bool ec_master_cycle_with_can_handler(EcMaster* master, uint32_t cycle_period_us
             continue;
         }
         const bool can_fd = ec_is_can_fd_layout(layout);
-        const bool legacy = layout->format != EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS;
+        const bool legacy =
+            !layout->gateway && layout->format != EC_SLAVE_FORMAT_CAN_FD_3_BUS_10_SLOTS;
         const EcSlaveOffsets* offsets = &master->offsets[slave];
         for (uint16_t bus = 0; bus < layout->bus_count; ++bus) {
             EcCanFdGroup* groups = master->can_rx[slave][bus];
             if (can_fd) {
                 ec_can_fd_begin_input(groups, now);
             }
-            for (uint16_t slot = 0; slot < layout->slots_per_bus; ++slot) {
-                const size_t motor_slot = ((size_t) bus * layout->slots_per_bus) + slot;
+            for (uint16_t slot = 0; slot < ec_bus_slots(layout, bus); ++slot) {
+                const size_t motor_slot =
+                    ec_motor_slot_offset(layout, bus, slot) / EC_CAN_SLOT_SIZE;
                 uint8_t raw[EC_CAN_SLOT_SIZE];
                 read_slot_from_domain(master, &offsets->in_motor[motor_slot], raw);
                 if (can_fd) {
@@ -1177,19 +1210,28 @@ bool ec_master_cycle_with_can_handler(EcMaster* master, uint32_t cycle_period_us
                                  : ec_can_fd_read_slot(raw, legacy, &frame) &&
                                        frame.len <= EC_CAN_SLOT_PAYLOAD_SIZE;
                     if (complete) {
-                        deliver_can_frame(master, slave, bus, slot, &frame, handler, user_data);
+                        deliver_can_frame(master, slave, bus, &frame, handler, user_data);
                     }
                 } else {
                     const MotorPackMsg packet = unpack_motor_slot(raw);
                     if (packet.len != 0 && packet.len <= EC_CAN_SLOT_PAYLOAD_SIZE) {
-                        process_motor_packet(master, slave, bus, slot, &packet);
+                        external_device_process_packet(&master->external_devices[slave][bus],
+                                                       &packet);
                     }
                 }
             }
         }
     }
 
-    flush_can_output(master);
+    // LRW 接收会将整段上周期数据写回域，必须在接收后覆盖输出区（含空槽）。
+    for (size_t slave = 0; slave < master->layout.slave_count; ++slave) {
+        const EcSlavePdoLayout* layout = &master->layout.slaves[slave];
+        if (layout->gateway) {
+            memcpy(master->domain_pd + master->offsets[slave].out_motor[0].id,
+                   master->gateway_output[slave], layout->pdo_size);
+        }
+    }
+    flush_can_output(master, monotonic_now_ns(), cycle_period_us);
     ecrt_domain_queue(master->domain);
     ecrt_master_send(master->master);
     clear_outputs(master);
@@ -1209,5 +1251,11 @@ void ec_print_layout(const EcMaster* master) {
         printf("slaveId=%zu ighSlave=%zu format=%s busCount=%zu slotsPerBus=%zu pdo=%zu\n", slave,
                slave, format_name(layout->format), layout->bus_count, layout->slots_per_bus,
                layout->pdo_size);
+        if (layout->gateway) {
+            for (size_t bus = 0; bus < 8; ++bus) {
+                printf("  CAN%zu slots=%u offset=%zu\n", bus, layout->slots[bus],
+                       layout->offsets[bus]);
+            }
+        }
     }
 }

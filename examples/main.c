@@ -61,6 +61,17 @@ static uint16_t parse_u16(const char* text) {
     return (uint16_t) strtoul(text, NULL, 0);
 }
 
+// 不允许溢出或不完整的从站、物理 CAN 及槽位编号被转换成其他有效目标。
+static bool parse_target_index(const char* text, uint16_t* index) {
+    char* end = NULL;
+    const unsigned long value = strtoul(text, &end, 0);
+    if (text[0] < '0' || text[0] > '9' || *end != '\0' || value > UINT16_MAX) {
+        return false;
+    }
+    *index = (uint16_t) value;
+    return true;
+}
+
 /**
  * @brief 将字符串解析为 float
  * @param[in] text 输入字符串
@@ -237,23 +248,62 @@ static bool build_operation(int argc, char** argv, int arg_index, const char* op
     return false;
 }
 
-static void print_imu_status(const ExternalImuStatus* imu, uint16_t imu_index) {
-    if (imu->has_acceleration) {
-        printf("imu[%u] acceleration x=%.3f y=%.3f z=%.3f m/s^2\n", imu_index, imu->acceleration.x,
-               imu->acceleration.y, imu->acceleration.z);
+// 8CAN 配置和映射复核使用独立的启动预算，不占用演示周期。
+static bool run_cycles(EcMaster* master, long period_us, const MotorConfig* config, uint16_t slot,
+                       const MotorPackMsg* packet) {
+    bool starting = false;
+    for (size_t i = 0; i < master->layout.slave_count; ++i) {
+        starting |= master->layout.slaves[i].gateway;
     }
-    if (imu->has_angular_velocity) {
-        printf("imu[%u] angular velocity x=%.3f y=%.3f z=%.3f dps\n", imu_index,
-               imu->angular_velocity.x, imu->angular_velocity.y, imu->angular_velocity.z);
+    struct timespec node;
+    if (clock_gettime(CLOCK_MONOTONIC, &node) != 0) {
+        return false;
     }
-    if (imu->has_euler_angle) {
-        printf("imu[%u] euler pitch=%.3f roll=%.3f heading=%.3f deg\n", imu_index,
-               imu->euler_angle.x, imu->euler_angle.y, imu->euler_angle.z);
+    const struct timespec deadline = {.tv_sec = node.tv_sec + 30, .tv_nsec = node.tv_nsec};
+    bool packet_sent = false;
+    bool cycle_ok = false;
+    int cycles = 0;
+    while (cycles < kDemoCycleCount) {
+        // 入队只准备输出，实际收发前复核时间；错过节点时保留同一条待发命令。
+        const bool queued = !starting && config != NULL && !packet_sent && master->operational &&
+                            ec_master_send_packet(master, config, slot, packet);
+        if (!demo_wait_for_cycle(&node, period_us, starting ? &deadline : NULL)) {
+            fputs(starting ? "8CAN startup failed. Check OP, WKC and PDO mapping.\n"
+                           : "EtherCAT cycle timer failed.\n",
+                  stderr);
+            return false;
+        }
+        cycle_ok = ec_master_cycle(master) && master->operational;
+        demo_timespec_add_us(&node, period_us);
+        if (starting) {
+            if (cycle_ok) {
+                struct timespec now;
+                if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec > deadline.tv_sec ||
+                    (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+                    fprintf(stderr, "8CAN startup timed out.\n");
+                    return false;
+                }
+                starting = false;
+            }
+            continue;
+        }
+        if (queued && !cycle_ok) {
+            fprintf(stderr, "Motor command cycle failed. The command will not be replayed.\n");
+            return false;
+        }
+        packet_sent |= queued;
+        ++cycles;
     }
-    if (imu->has_quaternion) {
-        printf("imu[%u] quaternion qw=%.6f qx=%.6f qy=%.6f qz=%.6f\n", imu_index,
-               imu->quaternion.qw, imu->quaternion.qx, imu->quaternion.qy, imu->quaternion.qz);
+
+    if (config != NULL && !packet_sent) {
+        fprintf(stderr, "Motor command not sent; check EtherCAT state and master diagnostics.\n");
+        return false;
     }
+    if (!cycle_ok) {
+        fprintf(stderr, "EtherCAT communication ended without valid OP and WKC.\n");
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -263,16 +313,13 @@ static void print_imu_status(const ExternalImuStatus* imu, uint16_t imu_index) {
  * @return 成功返回 0，参数错误返回 2，运行时错误返回 1
  */
 int main(int argc, char** argv) {
-    // 默认关闭：仅在 EC 转 CAN 型号及固件支持 CAN 时序 SDO 时改为 true。
+    // 默认不覆盖单路参数。动态 8CAN 启动时仍将未指定的通道设为 10 槽。
     const bool enableAdapterConfig = false;
-    // 请按自己的 EC 转 CAN、接线和设备参数修改下表；不是所有型号或旧版固件都支持。
+    // 按实际接线修改后启用。仅改槽位时省略四项时序参数，关闭通道须显式设置 has_slots。
     const EcAdapterConfig adapterConfigs[] = {
-        {.slave_id = 0,
-         .bus_id = 0,
-         .bitrate = 1000000,
-         .dbitrate = 5000000,
-         .sample_point = 0.75,
-         .dsample_point = 0.875},
+        {.slave_id = 0, .bus_id = 0, .slots = 6},
+        {.slave_id = 0, .bus_id = 1, .has_slots = true, .slots = 0},
+        {.slave_id = 0, .bus_id = 2, .slots = 20},
     };
     const size_t adapterConfigCount =
         enableAdapterConfig ? sizeof(adapterConfigs) / sizeof(adapterConfigs[0]) : 0;
@@ -285,10 +332,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (argc - op_index >= 3 && strcmp(argv[op_index], "imu-monitor") == 0) {
-        const uint16_t slave_id = parse_u16(argv[op_index + 1]);
-        const uint16_t bus_id = parse_u16(argv[op_index + 2]);
-        const uint16_t imu_index = argc - op_index >= 4 ? parse_u16(argv[op_index + 3]) : 0;
-        if (imu_index >= EXTERNAL_DEVICE_MAX_INDEX) {
+        uint16_t slave_id, bus_id, imu_index = 0;
+        if (!parse_target_index(argv[op_index + 1], &slave_id) ||
+            !parse_target_index(argv[op_index + 2], &bus_id) ||
+            (argc > op_index + 3 && !parse_target_index(argv[op_index + 3], &imu_index)) ||
+            imu_index >= EXTERNAL_DEVICE_MAX_INDEX) {
             print_usage(argv[0]);
             return 2;
         }
@@ -297,46 +345,18 @@ int main(int argc, char** argv) {
                                          &options)) {
             return 1;
         }
-        if (slave_id >= master.layout.slave_count ||
-            bus_id >= master.layout.slaves[slave_id].bus_count) {
+        if (!ec_validate_target(&master.layout, slave_id, bus_id, 0)) {
+            fprintf(stderr, "Unavailable IMU target slave=%u CAN%u.\n", slave_id, bus_id);
             ec_master_close(&master);
-            print_usage(argv[0]);
             return 2;
         }
-        bool communication_ready = false;
-        ExternalImuStatus previous = {0};
         if (priority > 0 && !set_dc_priority(priority)) {
             ec_master_close(&master);
             return 1;
         }
-        struct timespec next_cycle;
-        clock_gettime(CLOCK_MONOTONIC, &next_cycle);
-        for (int i = 0; i < kDemoCycleCount; ++i) {
-            if (ec_master_cycle(&master)) {
-                communication_ready = true;
-            }
-            const ExternalImuStatus* current =
-                &master.external_devices[slave_id][bus_id].imus[imu_index];
-            if (memcmp(&previous, current, sizeof(previous)) != 0) {
-                print_imu_status(current, imu_index);
-                previous = *current;
-            }
-            demo_wait_until_next_cycle(&next_cycle, options.cycle_period_us);
-        }
+        const bool ok = run_cycles(&master, options.cycle_period_us, NULL, 0, NULL);
         ec_master_close(&master);
-        if (!communication_ready) {
-            if (enableAdapterConfig) {
-                fprintf(stderr,
-                        "CAN timing SDO may have been rejected. Check the EC-to-CAN model "
-                        "and firmware version; if too old or unsupported, set "
-                        "enableAdapterConfig = false in examples/main.c and rebuild.\n");
-            }
-            fprintf(
-                stderr,
-                "No valid EtherCAT communication; check EtherCAT state and master diagnostics.\n");
-            return 1;
-        }
-        return 0;
+        return ok ? 0 : 1;
     }
     if (argc - op_index < 6) {
         print_usage(argv[0]);
@@ -345,10 +365,15 @@ int main(int argc, char** argv) {
 
     const char* master_index = argv[1];
     const char* op = argv[op_index];
-    MotorConfig config = motor_config_make(
-        parse_u16(argv[op_index + 1]), parse_u16(argv[op_index + 2]), parse_u16(argv[op_index + 4]),
-        (MotorModel) parse_u16(argv[op_index + 5]));
-    const uint16_t slot = parse_u16(argv[op_index + 3]);
+    uint16_t slave_id, bus_id, slot;
+    if (!parse_target_index(argv[op_index + 1], &slave_id) ||
+        !parse_target_index(argv[op_index + 2], &bus_id) ||
+        !parse_target_index(argv[op_index + 3], &slot)) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    MotorConfig config = motor_config_make(slave_id, bus_id, parse_u16(argv[op_index + 4]),
+                                           (MotorModel) parse_u16(argv[op_index + 5]));
     int arg_index = op_index + 6;
     if (!parse_frame_options(argc, argv, &arg_index, &config.flag)) {
         print_usage(argv[0]);
@@ -361,9 +386,6 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    printf("tx slaveId=%u busId=%u slot=%u motorId=%u flag=0x%02x len=%u\n", config.slaveId,
-           config.busId, slot, config.motorId, config.flag, packet.len);
-
     EcMaster master;
     if (!ec_master_open_with_configs(&master, master_index, activeAdapterConfigs,
                                      adapterConfigCount, &options)) {
@@ -371,6 +393,8 @@ int main(int argc, char** argv) {
     }
 
     if (!ec_validate_target(&master.layout, config.slaveId, config.busId, slot)) {
+        fprintf(stderr, "Unavailable motor target slave=%u CAN%u slot=%u.\n", slave_id, bus_id,
+                slot);
         ec_master_close(&master);
         return 1;
     }
@@ -379,33 +403,7 @@ int main(int argc, char** argv) {
         ec_master_close(&master);
         return 1;
     }
-    struct timespec next_cycle;
-    clock_gettime(CLOCK_MONOTONIC, &next_cycle);
-    bool packet_sent = false;
-    for (int i = 0; i < kDemoCycleCount; ++i) {
-        const bool packet_queued = !packet_sent && master.operational &&
-                                   ec_master_send_packet(&master, &config, slot, &packet);
-        const bool cycle_ok = ec_master_cycle(&master);
-        if (packet_queued && !cycle_ok) {
-            ec_master_close(&master);
-            fprintf(stderr,
-                    "Motor command cycle failed; check EtherCAT state and master diagnostics.\n");
-            return 1;
-        }
-        packet_sent = packet_sent || packet_queued;
-        demo_wait_until_next_cycle(&next_cycle, options.cycle_period_us);
-    }
-
+    const bool ok = run_cycles(&master, options.cycle_period_us, &config, slot, &packet);
     ec_master_close(&master);
-    if (!packet_sent) {
-        if (enableAdapterConfig) {
-            fprintf(stderr,
-                    "CAN timing SDO may have been rejected. Check the EC-to-CAN model "
-                    "and firmware version; if too old or unsupported, set "
-                    "enableAdapterConfig = false in examples/main.c and rebuild.\n");
-        }
-        fprintf(stderr, "Motor command not sent; check EtherCAT state and master diagnostics.\n");
-        return 1;
-    }
-    return 0;
+    return ok ? 0 : 1;
 }

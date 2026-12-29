@@ -165,6 +165,11 @@ uint8_t* __wrap_ecrt_domain_data(const ec_domain_t* domain) {
     return domain_pd;
 }
 
+size_t __wrap_ecrt_domain_size(const ec_domain_t* domain) {
+    (void) domain;
+    return sizeof(domain_pd);
+}
+
 int main(void) {
     EcMaster master;
     CHECK(ec_master_open(&master, "0"));

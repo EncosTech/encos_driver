@@ -1,93 +1,80 @@
+// SPDX-FileCopyrightText: 2026 Encos
+// SPDX-License-Identifier: MIT
+
 #include "example_igh/demo_timing.h"
 
 #include <errno.h>
+#include <stdint.h>
 
 enum {
     kNanosecondsPerSecond = 1000000000L,
     kNanosecondsPerMicrosecond = 1000L,
 };
 
-/**
- * @brief 将 timespec 时间点增加指定的微秒数
- * @param[in,out] time_point 时间指针，会被原地修改
- * @param[in] period_us 要增加的微秒数
- */
 void demo_timespec_add_us(struct timespec* time_point, long period_us) {
-    if (time_point == 0 || period_us <= 0) {
+    if (time_point == NULL || period_us <= 0) {
         return;
     }
 
-    time_point->tv_nsec += period_us * kNanosecondsPerMicrosecond;
-    while (time_point->tv_nsec >= kNanosecondsPerSecond) {
+    time_point->tv_sec += period_us / 1000000L;
+    time_point->tv_nsec += (period_us % 1000000L) * kNanosecondsPerMicrosecond;
+    if (time_point->tv_nsec >= kNanosecondsPerSecond) {
         time_point->tv_nsec -= kNanosecondsPerSecond;
         ++time_point->tv_sec;
     }
 }
 
-/**
- * @brief 比较两个 timespec
- * @param[in] lhs 左侧时间
- * @param[in] rhs 右侧时间
- * @return lhs < rhs 返回 -1，lhs == rhs 返回 0，lhs > rhs 返回 1
- */
-static int timespec_compare(const struct timespec* lhs, const struct timespec* rhs) {
-    if (lhs->tv_sec < rhs->tv_sec) {
-        return -1;
-    }
-    if (lhs->tv_sec > rhs->tv_sec) {
-        return 1;
-    }
-    if (lhs->tv_nsec < rhs->tv_nsec) {
-        return -1;
-    }
-    if (lhs->tv_nsec > rhs->tv_nsec) {
-        return 1;
-    }
-    return 0;
+static int64_t to_ns(const struct timespec* value) {
+    return (int64_t) value->tv_sec * kNanosecondsPerSecond + value->tv_nsec;
 }
 
-/**
- * @brief 计算两个 timespec 的差值
- * @param[in] end 结束时间
- * @param[in] begin 开始时间
- * @return 时间差（end - begin）
- */
-static struct timespec timespec_subtract(const struct timespec* end, const struct timespec* begin) {
-    struct timespec result = {
-        .tv_sec = end->tv_sec - begin->tv_sec,
-        .tv_nsec = end->tv_nsec - begin->tv_nsec,
-    };
-    if (result.tv_nsec < 0) {
-        result.tv_nsec += kNanosecondsPerSecond;
-        --result.tv_sec;
+bool demo_wait_for_cycle(struct timespec* node, long period_us, const struct timespec* deadline) {
+    if (node == NULL || period_us <= 0 || period_us > INT64_MAX / kNanosecondsPerMicrosecond) {
+        return false;
     }
-    return result;
-}
-
-/**
- * @brief 等待直到下一个周期
- * @param[in,out] next_cycle 下一个周期的时间点，会被更新为下一个周期
- * @param[in] period_us 周期时长（微秒）
- */
-void demo_wait_until_next_cycle(struct timespec* next_cycle, long period_us) {
-    if (next_cycle == 0 || period_us <= 0) {
-        return;
-    }
-
-    demo_timespec_add_us(next_cycle, period_us);
-
-    while (1) {
+    const int64_t period = (int64_t) period_us * kNanosecondsPerMicrosecond;
+    const int64_t tolerance = period_us < 1000 ? period / 10 : 100 * kNanosecondsPerMicrosecond;
+    const int64_t limit = deadline == NULL ? INT64_MAX : to_ns(deadline);
+    int64_t target = to_ns(node);
+    bool slept = false;
+    for (;;) {
         struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (timespec_compare(&now, next_cycle) >= 0) {
-            return;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || to_ns(&now) >= limit) {
+            return false;
+        }
+        bool missed_wake = false;
+        if (to_ns(&now) >= target) {
+            // 跨过多个节点时只考察最近的一拍，始终沿用原来的时间基准。
+            const int64_t late = (to_ns(&now) - target) % period;
+            target = to_ns(&now) - late;
+            if (late <= tolerance) {
+                node->tv_sec = target / kNanosecondsPerSecond;
+                node->tv_nsec = target % kNanosecondsPerSecond;
+                return true;
+            }
+            if (period > INT64_MAX - target) {
+                return false;
+            }
+            target += period;
+            missed_wake = slept;
         }
 
-        struct timespec remaining = timespec_subtract(next_cycle, &now);
-        while (nanosleep(&remaining, &remaining) != 0) {
-            if (errno != EINTR) {
-                return;
-            }
+        // 晚醒跳拍后，把下一次长等待分成两段，减少连续深睡晚醒。仍在原节点复核。
+        int64_t wake = target < limit ? target : limit;
+        if (missed_wake && target < limit && target - to_ns(&now) > 2 * tolerance) {
+            wake -= 2 * tolerance;
+        }
+        const struct timespec when = {.tv_sec = wake / kNanosecondsPerSecond,
+                                      .tv_nsec = wake % kNanosecondsPerSecond};
+        const int error = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &when, NULL);
+        slept = error == 0;
+        if (error != 0 && error != EINTR) {
+            return false;
         }
     }
+}
+
+void demo_wait_until_next_cycle(struct timespec* next_cycle, long period_us) {
+    demo_timespec_add_us(next_cycle, period_us);
+    (void) demo_wait_for_cycle(next_cycle, period_us, NULL);
 }

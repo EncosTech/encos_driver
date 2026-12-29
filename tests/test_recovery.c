@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "example_igh/ethercat_layer.h"
 
@@ -27,8 +28,13 @@ int __wrap_clock_gettime(clockid_t clock_id, struct timespec* now) {
     *now = (struct timespec){.tv_sec = 1, .tv_nsec = now_ns};
     return 0;
 }
+static bool simulate_lrw;
+
 int __wrap_ecrt_master_receive(ec_master_t* master) {
     (void) master;
+    if (simulate_lrw) {
+        memcpy(output + 8, sent + 8, 14);
+    }
     return 0;
 }
 int __wrap_ecrt_domain_process(ec_domain_t* value) {
@@ -60,6 +66,22 @@ int __wrap_ecrt_slave_config_state(const ec_slave_config_t* config,
     *state = configured;
     return 0;
 }
+static unsigned sync_calls;
+
+int __wrap_ecrt_master_application_time(ec_master_t* master, uint64_t time_ns) {
+    (void) master;
+    return time_ns ? 0 : -1;
+}
+int __wrap_ecrt_master_sync_reference_clock(ec_master_t* master) {
+    (void) master;
+    return 0;
+}
+int __wrap_ecrt_master_sync_slave_clocks(ec_master_t* master) {
+    (void) master;
+    ++sync_calls;
+    return 0;
+}
+
 static void set_offset(EcMotorOffsets* offsets, unsigned int base) {
     offsets->id = base;
     offsets->frame_flags = base + 4;
@@ -81,17 +103,18 @@ static void write_input_slot(size_t base, size_t slot, uint32_t id, uint8_t flag
 }
 
 typedef struct {
-    EcCanFrame frames[16];
-    uint16_t buses[16];
+    EcCanFrame frames[64];
+    uint16_t buses[64];
     size_t count;
 } ReceivedFrames;
 
 static void collect_frame(uint16_t slave, uint16_t bus, const EcCanFrame* frame, void* user) {
     ReceivedFrames* received = user;
-    if (slave == 0 && received->count < 16) {
+    if (slave == 0 && received->count < sizeof(received->frames) / sizeof(received->frames[0])) {
         received->frames[received->count] = *frame;
-        received->buses[received->count++] = bus;
+        received->buses[received->count] = bus;
     }
+    ++received->count;
 }
 
 static int test_can_fd_layout(size_t size) {
@@ -246,7 +269,197 @@ static int test_can_fd_layout(size_t size) {
     return 0;
 }
 
+static int test_gateway_fd_tx(void) {
+    EcMaster master = {0};
+    master.initialized = true;
+    master.domain_pd = output;
+    master.slave_configs[0] = (ec_slave_config_t*) &master;
+    master.layout.slave_count = 1;
+    master.layout.slaves[0] = (EcSlavePdoLayout){
+        .format = EC_SLAVE_FORMAT_CAN_FD_8_BUS,
+        .bus_count = 8,
+        .pdo_size = 7 * 14,
+        .gateway = true,
+        .slots = {[2] = 3, [5] = 4},
+        .offsets = {0, 0, 0, 42, 42, 42, 98, 98},
+    };
+    for (unsigned int i = 0; i < 7; ++i) {
+        set_offset(&master.offsets[0].out_motor[i], i * 14);
+        set_offset(&master.offsets[0].in_motor[i], (7 + i) * 14);
+    }
+    memset(output, 0, sizeof(output));
+    CHECK(ec_master_cycle(&master));
+
+    EcCanFrame frame = {.id = 0x123, .frame_flags = 0x06, .len = 64};
+    for (size_t i = 0; i < sizeof(frame.data); ++i) {
+        frame.data[i] = (uint8_t) i;
+    }
+    const EcCanFrame next = {.id = 0x42, .frame_flags = 0x06, .len = 1, .data = {0x67}};
+    const MotorConfig motor = {.busId = 5};
+    const MotorConfig other = {.busId = 2};
+    const MotorPackMsg packet = {.id = 0x55, .frame_flags = 0x06, .len = 1, .data = {0xAA}};
+    const uint8_t* can5 = sent + 3 * 14;
+    CHECK(!ec_master_send_can_frame(&master, 0, 2, &frame));
+    CHECK(master.can_tx_count == 0);
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &next));
+
+    // 固定电机槽优先，首片等整路空闲，后续同路短帧不能插队。
+    CHECK(ec_master_send_packet(&master, &motor, 1, &packet));
+    CHECK(ec_master_cycle(&master));
+    CHECK(master.can_tx_count == 2 && can5[14] == packet.id && can5[14 + 6] == 0xAA);
+    CHECK(can5[5] == 0 && can5[2 * 14 + 5] == 0 && can5[3 * 14 + 5] == 0);
+
+    for (size_t half = 0; half < 2; ++half) {
+        now_ns += 1000000;
+        CHECK(ec_master_cycle(&master));
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t part = half * 4 + i;
+            const uint8_t* slot = can5 + i * 14;
+            CHECK(slot[0] == 0x23 && slot[1] == 1 && slot[2] == 0 && slot[3] == 0);
+            CHECK(slot[4] == (0x16 | part << 5) && slot[5] == 64);
+            CHECK(memcmp(slot + 6, frame.data + part * 8, 8) == 0);
+        }
+        if (half == 0) {
+            CHECK(master.can_tx_count == 2);
+            CHECK(!ec_master_send_packet(&master, &motor, 0, &packet));
+            CHECK(!ec_master_send_packet(&master, &motor, 3, &packet));
+            CHECK(ec_master_send_packet(&master, &other, 0, &packet));
+        }
+    }
+    CHECK(master.can_tx_count == 1 && sent[0] == packet.id);
+    now_ns += 1000000;
+    CHECK(ec_master_cycle(&master));
+    CHECK(master.can_tx_count == 0 && can5[0] == next.id && can5[6] == 0x67);
+
+    // 48 字节尾片只占前两槽，其他电机槽仍可用。
+    frame.len = 48;
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    now_ns += 2000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(!ec_master_send_packet(&master, &motor, 1, &packet));
+    CHECK(ec_master_send_packet(&master, &motor, 2, &packet));
+    now_ns += 2000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(can5[4] == 0x96 && can5[14 + 4] == 0xB6);
+    CHECK(can5[2 * 14] == packet.id && can5[3 * 14 + 5] == 0);
+
+    // 到达两倍周期的期限时丢弃过期尾片，并释放保留槽。
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    now_ns += 2000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(can5[4] == 0x16 && master.can_tx_count == 1);
+    now_ns += 4000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(master.can_tx_count == 0);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(can5[i * 14 + 5] == 0);
+    }
+    CHECK(ec_master_send_packet(&master, &motor, 0, &packet));
+    now_ns += 2000000;
+    CHECK(ec_master_cycle_with_can_handler(&master, 2000, NULL, NULL));
+    CHECK(can5[0] == packet.id && can5[14 + 5] == 0);
+
+    // 断线时一并清理未发尾片和同路排队短帧，恢复后不得重放。
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &frame));
+    CHECK(ec_master_send_can_frame(&master, 0, 5, &next));
+    now_ns += 1000000;
+    CHECK(ec_master_cycle(&master));
+    CHECK(master.can_tx_count == 2 && can5[4] == 0x16);
+    observed.link_up = 0;
+    now_ns += 1000000;
+    CHECK(!ec_master_cycle(&master));
+    CHECK(master.can_tx_count == 0 && can5[5] == 0);
+    observed.link_up = 1;
+    now_ns += 1000000;
+    CHECK(ec_master_cycle(&master));
+    CHECK(can5[5] == 0 && can5[14 + 5] == 0);
+    return 0;
+}
+
+static int test_gateway_feedback(void) {
+    EcMaster master = {.sync_mode = EC_SYNC_DC, .cycle_period_us = 1000};
+    master.initialized = true;
+    master.domain_pd = output;
+    master.slave_configs[0] = (ec_slave_config_t*) &master;
+    master.layout.slave_count = 1;
+    master.layout.slaves[0] = (EcSlavePdoLayout){
+        .format = EC_SLAVE_FORMAT_CAN_FD_8_BUS, .gateway = true, .bus_count = 8, .pdo_size = 1120};
+    memset(output, 0, sizeof(output));
+    for (unsigned int bus = 0; bus < 8; ++bus) {
+        master.layout.slaves[0].slots[bus] = 10;
+        master.layout.slaves[0].offsets[bus] = bus * 140;
+        for (unsigned int slot = 0; slot < 10; ++slot) {
+            const unsigned int index = bus * 10 + slot;
+            set_offset(&master.offsets[0].out_motor[index], index * 14);
+            set_offset(&master.offsets[0].in_motor[index], 1120 + index * 14);
+            if (slot < 8) {
+                write_input_slot(1120, index, bus * 8 + slot + 1, 0x06, 8, 0x20);
+            }
+        }
+    }
+
+    // 同一拍收到 64 条反馈，周期函数不得向标准输出和标准错误写入日志。
+    ReceivedFrames received = {0};
+    FILE* log = tmpfile();
+    CHECK(log && fflush(NULL) == 0);
+    const int out = dup(STDOUT_FILENO);
+    const int err = dup(STDERR_FILENO);
+    CHECK(out >= 0 && err >= 0);
+    CHECK(dup2(fileno(log), STDOUT_FILENO) >= 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+    const bool ready = ec_master_cycle_with_can_handler(&master, 1000, collect_frame, &received);
+    write_input_slot(1120, 79, 0x3F4, 0x06, 8, 1);
+    const bool ready_without_handler = ec_master_cycle(&master);
+    const int flushed = fflush(NULL);
+    CHECK(dup2(out, STDOUT_FILENO) >= 0 && dup2(err, STDERR_FILENO) >= 0);
+    close(out);
+    close(err);
+    CHECK(flushed == 0 && lseek(fileno(log), 0, SEEK_END) == 0);
+    fclose(log);
+
+    CHECK(sync_calls == 2 && !master.dc_sync_failed);
+    CHECK(ready && ready_without_handler && master.operational && received.count == 64);
+    for (size_t i = 0; i < received.count; ++i) {
+        const EcCanFrame* frame = &received.frames[i];
+        CHECK(received.buses[i] == i / 8 && frame->id == i + 1);
+        CHECK(frame->frame_flags == 0x06 && frame->len == 8 && frame->data[0] == 0x20);
+    }
+    CHECK(master.external_devices[0][7].batteries[0].has_state);
+    return 0;
+}
+
+static int test_gateway_lrw(void) {
+    EcMaster master = {0};
+    master.initialized = true;
+    master.domain_pd = output;
+    master.slave_configs[0] = (ec_slave_config_t*) &master;
+    master.layout.slave_count = 1;
+    master.layout.slaves[0] = (EcSlavePdoLayout){.format = EC_SLAVE_FORMAT_CAN_FD_8_BUS,
+                                                 .gateway = true,
+                                                 .bus_count = 8,
+                                                 .slots = {[7] = 1},
+                                                 .pdo_size = 14};
+    set_offset(&master.offsets[0].out_motor[0], 8);
+    set_offset(&master.offsets[0].in_motor[0], 22);
+    memset(output, 0, sizeof(output));
+    memset(sent, 0, sizeof(sent));
+    simulate_lrw = true;
+    CHECK(ec_master_cycle(&master));
+    const MotorConfig config = {.busId = 7};
+    const MotorPackMsg packet = {.id = 57, .frame_flags = 6, .len = 8, .data = {12}};
+    CHECK(ec_master_send_packet(&master, &config, 0, &packet));
+    CHECK(ec_master_cycle(&master));
+    CHECK(sent[8] == 57 && sent[12] == 6 && sent[13] == 8 && sent[14] == 12);
+    CHECK(ec_master_cycle(&master));
+    CHECK(memcmp(sent + 8, (uint8_t[14]){0}, 14) == 0);
+    simulate_lrw = false;
+    return 0;
+}
+
 int main(void) {
+    CHECK(test_gateway_feedback() == 0);
+    CHECK(test_gateway_lrw() == 0);
+    CHECK(test_gateway_fd_tx() == 0);
     EcMaster master = {0};
     master.initialized = true;
     master.domain_pd = output;
