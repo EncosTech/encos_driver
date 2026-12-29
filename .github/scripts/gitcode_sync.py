@@ -43,6 +43,7 @@ class API:
         self.platform = platform
         self.token = token
         self.base = "https://api.github.com" if platform == "github" else "https://api.gitcode.com/api/v5"
+        self.next_request = 0.0
         self.session = requests.Session()
         self.session.headers["User-Agent"] = "EncosTech-GitCode-Sync"
         if platform == "github":
@@ -52,8 +53,14 @@ class API:
         params, data = dict(params or {}), dict(data or {})
         if self.platform == "gitcode":
             params["access_token"] = self.token
-        # Retry reads only; retrying POST after a lost response could duplicate assets.
+        # Only an explicit rate-limit rejection permits retrying a write.
+        # Retrying a POST after a lost response could duplicate attachments.
         for attempt in range(4):
+            if self.platform == "gitcode":
+                delay = self.next_request - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                self.next_request = time.monotonic() + 2.6
             try:
                 response = self.session.request(
                     method, self.base + path, params=params,
@@ -66,6 +73,13 @@ class API:
                     continue
                 detail = str(error).replace(self.token, '***').replace(quote(self.token, safe=''), '***')
                 raise RuntimeError(f"{self.platform} {method} {path}: {type(error).__name__}: {detail[:500]}") from None
+            if self.platform == "gitcode" and response.status_code == 429 and attempt < 3 and not files:
+                # The account quota is shared across all repository workflows.
+                retry = response.headers.get("Retry-After", "")
+                delay = max(65, int(retry) if retry.isdigit() else 0)
+                print(f"GitCode rate limit reached; retrying in {delay}s", flush=True)
+                time.sleep(delay)
+                continue
             if method == "GET" and response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                 time.sleep(2 ** attempt)
                 continue
@@ -320,6 +334,16 @@ def fingerprint(asset):
     return {key: asset.get(key) for key in ("id", "name", "size", "updated_at", "digest")}
 
 
+def same_asset(asset, existing, previous):
+    if existing.get("size") != asset["size"]:
+        return False
+    # A previous run may have uploaded the file before committing its manifest.
+    digest = asset.get("digest")
+    if digest and digest.startswith("sha256:") and existing.get("digest"):
+        return digest == existing["digest"]
+    return previous.get(asset["name"]) == {**fingerprint(asset), "destination_id": existing["id"]}
+
+
 def release_attachments(gitcode, target_path, tag):
     release = gitcode.request('GET', target_path + '/releases/tags/' + quote(tag, safe=''))
     # API includes generated source archives without IDs; only uploaded files
@@ -352,9 +376,8 @@ def sync_releases(github, gitcode, source_path, target_path, directory):
             name = asset["name"]
             matches = [a for a in existing if a["name"] == name]
             signature = fingerprint(asset)
-            if (len(matches) == 1 and previous.get(name) == {**signature, 'destination_id': matches[0]['id']}
-                    and matches[0].get("size") == asset["size"]):
-                manifest[name] = previous[name]
+            if len(matches) == 1 and same_asset(asset, matches[0], previous):
+                manifest[name] = {**signature, 'destination_id': matches[0]['id']}
                 continue
             file = directory / f"asset-{asset['id']}"
             github.download(asset, file)
