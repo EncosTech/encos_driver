@@ -427,8 +427,11 @@ case "${remote_branch_status}" in
     ;;
 esac
 
+# Keep GitHub-managed files intact even with --delete-excluded and source-side conflicts.
 rsync -a --delete --delete-excluded \
   --filter='protect /.git/' \
+  --filter='protect /.github' \
+  --exclude='/.github' \
   --exclude='.git' \
   --exclude='.gitmodules' \
   --exclude='/.gitea/' \
