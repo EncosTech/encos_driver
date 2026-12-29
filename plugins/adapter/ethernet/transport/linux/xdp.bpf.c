@@ -13,7 +13,7 @@
 
 struct {
     __uint(type, BPF_MAP_TYPE_XSKMAP);
-    __uint(max_entries, 64);
+    __uint(max_entries, ENCOS_XDP_MAX_QUEUES);
     __type(key, __u32);
     __type(value, __u32);
 } sockets SEC(".maps");
@@ -38,7 +38,7 @@ SEC("xdp") int ethernet_redirect(struct xdp_md* ctx) {
         return XDP_PASS;
     __u32 zero = 0;
     struct encos_xdp_filter* filter = bpf_map_lookup_elem(&filters, &zero);
-    if (!filter || ctx->rx_queue_index != filter->queue ||
+    if (!filter ||
         (filter->remote_ip ? ip->saddr != filter->remote_ip
                            : (ip->saddr & bpf_htonl(0xffffff00U)) != bpf_htonl(0xc0a86400U)) ||
         ip->daddr != filter->local_ip || udp->source != filter->remote_port ||

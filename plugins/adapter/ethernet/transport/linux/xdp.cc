@@ -11,37 +11,32 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
-#include <filesystem>
 #include <linux/sockios.h>
-#include <map>
-#include <mutex>
 #include <net/if.h>
 #include <net/if_arp.h>
 #include <poll.h>
-#include <spawn.h>
+#include <set>
 #include <stdexcept>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <xdp/xsk.h>
 
-#include "ethernet/ethernet_slave.h"
-#include "ethernet/protocol/gateway_payload.h"
-#include "pin_clock_index.h"
-#include "tsn_gate.h"
+#include "utils/ethernetBase/ethernet_slave.h"
+#include "utils/ethernetBase/protocol/gateway_payload.h"
+#include "utils/ethernetBase/transport/linux/helper_process.h"
 #include "utils/fdBroker/file_capabilities.h"
 #include "utils/tracy.h"
-#include "xdp_shared.h"
+#include "xdp_bootstrap.h"
+#include "xdp_rings.h"
 #ifdef ENCOS_STATIC_MODE
 #include "ethernet_xdp_embedded.generated.h"
 #include "xdp_session.h"
 #endif
-extern char** environ;
 
 namespace encos::ethernet {
 namespace {
@@ -52,17 +47,6 @@ void Require(bool ok, const char* what) {
 long long MonotonicNs() {
     timespec now{};
     return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec * 1000000000LL + now.tv_nsec : 0;
-}
-void RequireSingleRxQueue(const Endpoint& endpoint) {
-    const auto path = std::filesystem::path("/sys/class/net") / endpoint.interface_name / "queues";
-    unsigned count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(path))
-        if (entry.path().filename().string().rfind("rx-", 0) == 0)
-            ++count;
-    if (count != 1 || !std::filesystem::exists(path / "rx-0"))
-        throw std::runtime_error(
-            "Ethernet AF_XDP requires one RX queue on " + endpoint.interface_name +
-            "; configure with ethtool -L <interface> combined 1 (or rx 1), then retry");
 }
 struct Mapping {
     void* data = MAP_FAILED;
@@ -77,62 +61,123 @@ struct Mapping {
         Require(data != MAP_FAILED, "mmap AF_XDP ring");
     }
 };
+
+struct Queue : XdpRings {
+    unsigned id;
+    XdpFds fds;
+    int socket;
+    Mapping memory, rx_map, tx_map, fill_map, completion_map;
+    Queue(unsigned number, XdpFds descriptors)
+        : id(number), fds(std::move(descriptors)), socket(fds.values[0]) {}
+    template <class Ring>
+    void MapRing(Mapping& mapping, Ring& ring, const xdp_ring_offset& offset, uint32_t count,
+                 std::size_t element_size, off_t page) {
+        mapping.Open(socket, offset.desc + count * element_size, page);
+        auto* base = static_cast<uint8_t*>(mapping.data);
+        ring.producer = reinterpret_cast<uint32_t*>(base + offset.producer);
+        ring.consumer = reinterpret_cast<uint32_t*>(base + offset.consumer);
+        ring.flags = reinterpret_cast<uint32_t*>(base + offset.flags);
+        ring.ring = base + offset.desc;
+        ring.size = count;
+        ring.mask = count - 1;
+    }
+    void Map() {
+        xdp_mmap_offsets offsets{};
+        socklen_t length = sizeof(offsets);
+        Require(getsockopt(socket, SOL_XDP, XDP_MMAP_OFFSETS, &offsets, &length) == 0,
+                "Read XDP ring offsets");
+        memory.Open(fds.values[1], ENCOS_XDP_UMEM_SIZE, 0);
+        MapRing(rx_map, rx, offsets.rx, ENCOS_XDP_RX_SIZE, sizeof(xdp_desc), XDP_PGOFF_RX_RING);
+        if (id == 0)
+            MapRing(tx_map, tx, offsets.tx, ENCOS_XDP_TX_SIZE, sizeof(xdp_desc), XDP_PGOFF_TX_RING);
+        MapRing(fill_map, fill, offsets.fr, ENCOS_XDP_RX_SIZE, sizeof(uint64_t),
+                XDP_UMEM_PGOFF_FILL_RING);
+        MapRing(completion_map, completion, offsets.cr, ENCOS_XDP_TX_SIZE, sizeof(uint64_t),
+                XDP_UMEM_PGOFF_COMPLETION_RING);
+        tx.cached_cons = ENCOS_XDP_TX_SIZE;
+        fill.cached_cons = ENCOS_XDP_RX_SIZE;
+        uint32_t index = 0;
+        Require(xsk_ring_prod__reserve(&fill, ENCOS_XDP_RX_SIZE, &index) == ENCOS_XDP_RX_SIZE,
+                "Prime XDP fill ring");
+        for (uint32_t i = 0; i < ENCOS_XDP_RX_SIZE; i++)
+            *xsk_ring_prod__fill_addr(&fill, index + i) = i * ENCOS_XDP_FRAME_SIZE;
+        xsk_ring_prod__submit(&fill, ENCOS_XDP_RX_SIZE);
+        pending_fill.reserve(ENCOS_XDP_RX_SIZE);
+        if (id == 0)
+            for (uint64_t i = ENCOS_XDP_RX_SIZE; i < ENCOS_XDP_FRAME_COUNT; i++)
+                free_tx.push_back(i * ENCOS_XDP_FRAME_SIZE);
+        WakeRx();
+    }
+    void Kick() {
+        if (xsk_ring_prod__needs_wakeup(&tx)) {
+            if (sendto(socket, nullptr, 0, MSG_DONTWAIT, nullptr, 0) < 0 && errno != EAGAIN &&
+                errno != EBUSY && errno != ENOBUFS)
+                Require(false, "Wake AF_XDP TX");
+        }
+    }
+
+    void WakeRx() {
+        if (!xsk_ring_prod__needs_wakeup(&fill))
+            return;
+        pollfd fd{socket, POLLIN, 0};
+        if (poll(&fd, 1, 0) < 0 && errno != EINTR)
+            Require(false, "Wake AF_XDP RX");
+    }
+};
 }  // namespace
-void ConfigureXdpHostInterface(const std::string& interface_name, const std::string& broker_path) {
-    if (interface_name.empty() || interface_name.size() >= IFNAMSIZ ||
-        interface_name.find(':') != std::string::npos)
-        throw std::invalid_argument("Invalid Ethernet interface name");
-#ifdef ENCOS_STATIC_MODE
-    (void) broker_path;
-    RequireXdpProcessCapabilities();
-    ConfigureXdpInterfaceDirect(interface_name.c_str());
-#else
-    fd_broker::EnsureFileCapabilities(broker_path, {CAP_NET_RAW, CAP_NET_ADMIN, CAP_BPF},
-                                      "cap_net_raw,cap_net_admin,cap_bpf+ep");
-    std::array<char*, 4> args{const_cast<char*>(broker_path.c_str()),
-                              const_cast<char*>("--configure-interface"),
-                              const_cast<char*>(interface_name.c_str()), nullptr};
-    pid_t child = -1;
-    const int result =
-        posix_spawn(&child, broker_path.c_str(), nullptr, nullptr, args.data(), environ);
-    if (result != 0)
-        throw std::runtime_error("Start Ethernet network configuration: " +
-                                 std::string(std::strerror(result)));
-    int status = 0;
-    pid_t waited;
-    do {
-        waited = waitpid(child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error(
-            "Ethernet network configuration failed; check broker CAP_NET_ADMIN");
-#endif
+void XdpRings::Reap() {
+    uint32_t index = 0;
+    const auto count = xsk_ring_cons__peek(&completion, ENCOS_XDP_TX_SIZE, &index);
+    for (uint32_t i = 0; i < count; i++)
+        free_tx.push_back(*xsk_ring_cons__comp_addr(&completion, index + i));
+    if (count)
+        xsk_ring_cons__release(&completion, count);
 }
-struct XdpTransport::Impl {
+struct XdpTransport::Impl : XdpReceiver {
     Route route;
-    std::string interface_name, clock_helper;
-    std::mutex gate_mutex;
-    bool multi = false;
-    std::map<unsigned, Route> routes;
-    std::unordered_map<uint32_t, unsigned> sources;
-    int udp = -1, control = -1, socket = -1, memory_fd = -1, wake = -1;
-    pid_t child = -1;
+    int udp = -1, wake = -1;
+    std::vector<std::unique_ptr<Queue>> queues;
+    std::vector<pollfd> descriptors;
+    std::size_t next = 0;
+    std::unique_ptr<HelperProcess> broker;
 #ifdef ENCOS_STATIC_MODE
     std::unique_ptr<XdpSession> session;
 #endif
-    Mapping memory, rx_map, tx_map, fill_map, completion_map;
-    xsk_ring_cons rx{}, completion{};
-    xsk_ring_prod tx{}, fill{};
-    std::vector<uint64_t> free_tx, pending_fill;
-    const bool collect_stats = std::getenv("ENCOS_ETHERNET_STATS") != nullptr;
-    uint64_t tx_packets = 0, tx_records = 0, rx_packets = 0, rx_records = 0, rx_invalid = 0;
-    std::array<uint64_t, 8> tx_controls{}, rx_statuses{};
-
+    uint64_t tx_packets = 0, tx_records = 0;
+    std::array<uint64_t, 8> tx_controls{};
+    Impl() {
+        collect_stats = std::getenv("ENCOS_ETHERNET_STATS") != nullptr;
+    }
     ~Impl() {
-        if (socket >= 0 && collect_stats) {
+        if (collect_stats && !queues.empty()) {
+            XdpRxStats total;
             xdp_statistics stats{};
-            socklen_t size = sizeof(stats);
-            const int result = getsockopt(socket, SOL_XDP, XDP_STATISTICS, &stats, &size);
+            int stats_errno = 0;
+            for (const auto& q : queues) {
+                total += q->stats;
+                xdp_statistics local{};
+                socklen_t size = sizeof(local);
+                const int rc = getsockopt(q->socket, SOL_XDP, XDP_STATISTICS, &local, &size);
+                if (rc != 0)
+                    stats_errno = errno;
+                stats.rx_dropped += local.rx_dropped;
+                stats.rx_ring_full += local.rx_ring_full;
+                stats.rx_fill_ring_empty_descs += local.rx_fill_ring_empty_descs;
+                stats.rx_invalid_descs += local.rx_invalid_descs;
+                stats.tx_invalid_descs += local.tx_invalid_descs;
+                std::fprintf(stderr,
+                             "AF_XDP rx-%u: rx_packets=%llu rx_records=%llu invalid_packets=%llu "
+                             "rx_dropped=%llu rx_ring_full=%llu rx_fill_empty=%llu "
+                             "rx_invalid_desc=%llu stats_errno=%d\n",
+                             q->id, static_cast<unsigned long long>(q->stats.packets),
+                             static_cast<unsigned long long>(q->stats.records),
+                             static_cast<unsigned long long>(q->stats.invalid),
+                             static_cast<unsigned long long>(local.rx_dropped),
+                             static_cast<unsigned long long>(local.rx_ring_full),
+                             static_cast<unsigned long long>(local.rx_fill_ring_empty_descs),
+                             static_cast<unsigned long long>(local.rx_invalid_descs),
+                             rc == 0 ? 0 : stats_errno);
+            }
             std::fprintf(stderr,
                          "%s statistics: tx_packets=%llu tx_records=%llu rx_packets=%llu "
                          "rx_records=%llu invalid_packets=%llu stats_errno=%d "
@@ -140,9 +185,9 @@ struct XdpTransport::Impl {
                          "rx_invalid_desc=%llu tx_invalid_desc=%llu\n",
                          "AF_XDP", static_cast<unsigned long long>(tx_packets),
                          static_cast<unsigned long long>(tx_records),
-                         static_cast<unsigned long long>(rx_packets),
-                         static_cast<unsigned long long>(rx_records),
-                         static_cast<unsigned long long>(rx_invalid), result == 0 ? 0 : errno,
+                         static_cast<unsigned long long>(total.packets),
+                         static_cast<unsigned long long>(total.records),
+                         static_cast<unsigned long long>(total.invalid), stats_errno,
                          static_cast<unsigned long long>(stats.rx_dropped),
                          static_cast<unsigned long long>(stats.rx_ring_full),
                          static_cast<unsigned long long>(stats.rx_fill_ring_empty_descs),
@@ -153,23 +198,20 @@ struct XdpTransport::Impl {
                              "AF_XDP", bus, static_cast<unsigned long long>(tx_controls[bus]),
                              static_cast<unsigned long long>(rx_statuses[bus]));
         }
+
+        broker.reset();
+#ifdef ENCOS_STATIC_MODE
+        session.reset();
+#endif
         if (udp >= 0)
             close(udp);
-        if (socket >= 0)
-            close(socket);
-        if (memory_fd >= 0)
-            close(memory_fd);
         if (wake >= 0)
             close(wake);
-        if (control >= 0)
-            close(control);
-        if (child > 0) {
-            int status = 0;
-            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-        }
     }
+    unsigned interface_index = 0;
     void ConfigureRoute(const Endpoint& endpoint) {
-        interface_name = endpoint.interface_name;
+        interface_index = if_nametoindex(endpoint.interface_name.c_str());
+        Require(interface_index != 0, "Resolve AF_XDP interface");
         udp = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         Require(udp >= 0, "UDP discovery socket");
         ifreq interface{};
@@ -183,7 +225,7 @@ struct XdpTransport::Impl {
         local.sin_port = 0;
         Require(bind(udp, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0,
                 "Bind local UDP address");
-        const auto iface_index = htonl(if_nametoindex(endpoint.interface_name.c_str()));
+        const auto iface_index = htonl(interface_index);
         Require(setsockopt(udp, IPPROTO_IP, IP_UNICAST_IF, &iface_index, sizeof iface_index) == 0,
                 "Select UDP interface");
         sockaddr_in remote{};
@@ -232,155 +274,81 @@ struct XdpTransport::Impl {
                 "board link");
         throw std::runtime_error("No neighbor for discovered slave " + endpoint.address);
     }
+
     void Bootstrap(const Endpoint& endpoint, const std::string& path) {
+        const auto& name = endpoint.interface_name;
+        const auto ids = ReadRxQueues(name, interface_index);
         encos_xdp_request request{};
-        std::strncpy(request.interface_name, endpoint.interface_name.c_str(),
-                     sizeof(request.interface_name) - 1);
+        request.ifindex = interface_index;
+        std::memcpy(request.interface_name, name.c_str(), name.size() + 1);
         request.filter = {route.local_ip, multi ? 0U : route.remote_ip, htons(route.local_port),
-                          htons(route.remote_port), 0};
+                          htons(route.remote_port)};
+        wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        Require(wake >= 0, "eventfd");
+        descriptors.push_back({wake, POLLIN, 0});
 #ifdef ENCOS_STATIC_MODE
         (void) path;
         RequireXdpProcessCapabilities();
         session = std::make_unique<XdpSession>();
         session->OpenMemory(request, kEmbeddedXdpFilter, sizeof(kEmbeddedXdpFilter));
-        socket = fcntl(session->SocketFd(), F_DUPFD_CLOEXEC, 0);
-        Require(socket >= 0, "Duplicate AF_XDP socket");
-        memory_fd = fcntl(session->MemoryFd(), F_DUPFD_CLOEXEC, 0);
-        Require(memory_fd >= 0, "Duplicate AF_XDP UMEM descriptor");
+        if (ids != session->QueueIds())
+            throw std::runtime_error(name + ": RX queues changed during startup");
 #else
-        clock_helper =
-            (std::filesystem::path(path).parent_path() / "EthernetPinClockExecutable").string();
-        if (!std::filesystem::exists(clock_helper))
-            clock_helper.clear();
         fd_broker::EnsureFileCapabilities(path, {CAP_NET_RAW, CAP_NET_ADMIN, CAP_BPF},
                                           "cap_net_raw,cap_net_admin,cap_bpf+ep");
-        int pair[2];
-        Require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "socketpair");
-        control = pair[0];
-        posix_spawn_file_actions_t actions;
-        posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_addclose(&actions, pair[0]);
-        posix_spawn_file_actions_adddup2(&actions, pair[1], 3);
-        if (pair[1] != 3)
-            posix_spawn_file_actions_addclose(&actions, pair[1]);
-        std::array<char*, 4> argv{const_cast<char*>(path.c_str()),
-                                  const_cast<char*>("--control-fd"), const_cast<char*>("3"),
-                                  nullptr};
-        // 辅助进程必须在 Ctrl+C 后继续收尾，直到父进程关闭控制连接。
-        // 独立进程组避免终端 SIGINT 绕过 Session 析构和 XDP 卸载。
-        posix_spawnattr_t attributes;
-        int result = posix_spawnattr_init(&attributes);
-        if (result == 0) {
-            result = posix_spawnattr_setpgroup(&attributes, 0);
-            if (result == 0)
-                result = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-            if (result == 0)
-                result =
-                    posix_spawn(&child, path.c_str(), &actions, &attributes, argv.data(), environ);
-            posix_spawnattr_destroy(&attributes);
-        }
-        posix_spawn_file_actions_destroy(&actions);
-        close(pair[1]);
-        if (result) {
-            child = -1;
-            errno = result;
-            Require(false, "Start EthernetXdpBrokerExecutable");
-        }
-        Require(send(control, &request, sizeof(request), MSG_NOSIGNAL) == sizeof(request),
-                "Send XDP bootstrap configuration");
-        pollfd pending{control, POLLIN, 0};
-        Require(poll(&pending, 1, 5000) > 0, "AF_XDP initialization timeout");
-        encos_xdp_reply reply{};
-        iovec io{&reply, sizeof(reply)};
-        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * 2)> ancillary{};
-        msghdr message{};
-        message.msg_iov = &io;
-        message.msg_iovlen = 1;
-        message.msg_control = ancillary.data();
-        message.msg_controllen = ancillary.size();
-        const auto n = recvmsg(control, &message, MSG_CMSG_CLOEXEC);
-        Require(n == sizeof(reply) && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)),
-                "Receive XDP bootstrap reply");
-        if (reply.error) {
-            std::string reason(reply.message, strnlen(reply.message, sizeof(reply.message)));
-            if (reply.error == EPERM || reply.error == EACCES)
-                reason +=
-                    "; authorize helper: sudo setcap cap_net_raw,cap_net_admin,cap_bpf+ep " + path;
-            throw std::runtime_error(reason);
-        }
-        auto* c = CMSG_FIRSTHDR(&message);
-        Require(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
-                    c->cmsg_len == CMSG_LEN(sizeof(int) * 2),
-                "Receive AF_XDP descriptors");
-        std::array<int, 2> fds{};
-        std::memcpy(fds.data(), CMSG_DATA(c), sizeof(fds));
-        socket = fds[0];
-        memory_fd = fds[1];
+        broker = std::make_unique<HelperProcess>(path);
+        const int control = broker->Control();
+        XdpMessage prepare{XdpOp::Prepare, 0};
+        prepare.request = request;
+        SendXdpMessage(control, prepare);
+        ReceiveQueueList(control, interface_index, ids);
+        descriptors.push_back({control, 0, 0});
 #endif
-    }
-    template <class Ring>
-    void MapRing(Mapping& mapping, Ring& ring, const xdp_ring_offset& offset, uint32_t count,
-                 std::size_t element_size, off_t page) {
-        mapping.Open(socket, offset.desc + count * element_size, page);
-        auto* base = static_cast<uint8_t*>(mapping.data);
-        ring.producer = reinterpret_cast<uint32_t*>(base + offset.producer);
-        ring.consumer = reinterpret_cast<uint32_t*>(base + offset.consumer);
-        ring.flags = reinterpret_cast<uint32_t*>(base + offset.flags);
-        ring.ring = base + offset.desc;
-        ring.size = count;
-        ring.mask = count - 1;
-    }
-    void Map() {
-        xdp_mmap_offsets offsets{};
-        socklen_t length = sizeof(offsets);
-        Require(getsockopt(socket, SOL_XDP, XDP_MMAP_OFFSETS, &offsets, &length) == 0,
-                "Read XDP ring offsets");
-        memory.Open(memory_fd, ENCOS_XDP_UMEM_SIZE, 0);
-        MapRing(rx_map, rx, offsets.rx, ENCOS_XDP_RX_SIZE, sizeof(xdp_desc), XDP_PGOFF_RX_RING);
-        MapRing(tx_map, tx, offsets.tx, ENCOS_XDP_TX_SIZE, sizeof(xdp_desc), XDP_PGOFF_TX_RING);
-        MapRing(fill_map, fill, offsets.fr, ENCOS_XDP_RX_SIZE, sizeof(uint64_t),
-                XDP_UMEM_PGOFF_FILL_RING);
-        MapRing(completion_map, completion, offsets.cr, ENCOS_XDP_TX_SIZE, sizeof(uint64_t),
-                XDP_UMEM_PGOFF_COMPLETION_RING);
-        tx.cached_cons = ENCOS_XDP_TX_SIZE;
-        fill.cached_cons = ENCOS_XDP_RX_SIZE;
-        uint32_t index = 0;
-        Require(xsk_ring_prod__reserve(&fill, ENCOS_XDP_RX_SIZE, &index) == ENCOS_XDP_RX_SIZE,
-                "Prime XDP fill ring");
-        for (uint32_t i = 0; i < ENCOS_XDP_RX_SIZE; i++)
-            *xsk_ring_prod__fill_addr(&fill, index + i) = i * ENCOS_XDP_FRAME_SIZE;
-        xsk_ring_prod__submit(&fill, ENCOS_XDP_RX_SIZE);
-        for (uint64_t i = ENCOS_XDP_RX_SIZE; i < ENCOS_XDP_FRAME_COUNT; i++)
-            free_tx.push_back(i * ENCOS_XDP_FRAME_SIZE);
-        wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        Require(wake >= 0, "eventfd");
-    }
-    void Kick() {
-        if (xsk_ring_prod__needs_wakeup(&tx)) {
-            if (sendto(socket, nullptr, 0, MSG_DONTWAIT, nullptr, 0) < 0 && errno != EAGAIN &&
-                errno != EBUSY && errno != ENOBUFS)
-                Require(false, "Wake AF_XDP TX");
+        std::set<std::pair<dev_t, ino_t>> seen;
+        for (auto id : ids) {
+            try {
+#ifdef ENCOS_STATIC_MODE
+                XdpFds fds;
+                fds.values[0] = fcntl(session->SocketFd(id), F_DUPFD_CLOEXEC, 0);
+                Require(fds.values[0] >= 0, "Duplicate AF_XDP socket");
+                fds.values[1] = fcntl(session->MemoryFd(id), F_DUPFD_CLOEXEC, 0);
+                Require(fds.values[1] >= 0, "Duplicate AF_XDP UMEM");
+#else
+                auto fds = ReceiveQueue(control, interface_index, id);
+#endif
+                struct stat info {};
+                for (int fd : fds.values) {
+                    Require(fstat(fd, &info) == 0, "Inspect AF_XDP descriptors");
+                    if (!seen.emplace(info.st_dev, info.st_ino).second)
+                        throw std::runtime_error("Duplicate AF_XDP queue descriptor");
+                }
+                if (info.st_size != ENCOS_XDP_UMEM_SIZE)
+                    throw std::runtime_error("Unexpected AF_XDP UMEM size");
+                auto queue = std::make_unique<Queue>(id, std::move(fds));
+                queue->Map();
+                descriptors.push_back({queue->socket, POLLIN, 0});
+                queues.push_back(std::move(queue));
+            } catch (const std::exception& e) {
+                throw std::runtime_error(name + " rx-" + std::to_string(id) +
+                                         " mapping: " + e.what());
+            }
         }
-    }
-    void Reap() {
-        uint32_t index = 0;
-        const auto count = xsk_ring_cons__peek(&completion, ENCOS_XDP_TX_SIZE, &index);
-        for (uint32_t i = 0; i < count; i++)
-            free_tx.push_back(*xsk_ring_cons__comp_addr(&completion, index + i));
-        if (count)
-            xsk_ring_cons__release(&completion, count);
+#ifdef ENCOS_STATIC_MODE
+        session->Activate();
+#else
+        SendXdpMessage(control, XdpMessage{XdpOp::Ready, interface_index});
+        ReceiveXdpMessage(control, XdpOp::Active, interface_index);
+#endif
     }
 };
 XdpTransport::XdpTransport(const Endpoint& endpoint, const std::string& broker_path)
-    : impl_(std::make_unique<Impl>()) {
-    RequireSingleRxQueue(endpoint);
+    : InterfaceTransport({endpoint}), impl_(std::make_unique<Impl>()) {
     impl_->ConfigureRoute(endpoint);
     impl_->Bootstrap(endpoint, broker_path);
-    impl_->Map();
     impl_->AddRoute(endpoint);
 }
 XdpTransport::XdpTransport(const std::vector<Endpoint>& endpoints, const std::string& broker_path)
-    : impl_(std::make_unique<Impl>()) {
+    : InterfaceTransport(endpoints), impl_(std::make_unique<Impl>()) {
     if (endpoints.empty())
         throw std::runtime_error("No Ethernet slaves discovered");
     for (const auto& ep : endpoints) {
@@ -388,7 +356,6 @@ XdpTransport::XdpTransport(const std::vector<Endpoint>& endpoints, const std::st
             throw std::invalid_argument("Slaves must share one interface and UDP 5000");
         (void) SlaveId(ep.address);
     }
-    RequireSingleRxQueue(endpoints.front());
     impl_->multi = true;
     impl_->ConfigureRoute(endpoints.front());
     if ((ntohl(impl_->route.local_ip) & 0xffffff00U) != 0xc0a86400U)
@@ -399,32 +366,10 @@ XdpTransport::XdpTransport(const std::vector<Endpoint>& endpoints, const std::st
     if (ntohl(reinterpret_cast<sockaddr_in*>(&netmask.ifr_netmask)->sin_addr.s_addr) != 0xffffff00U)
         throw std::invalid_argument("Host interface requires netmask 255.255.255.0");
     impl_->Bootstrap(endpoints.front(), broker_path);
-    impl_->Map();
     for (const auto& ep : endpoints)
         impl_->AddRoute(ep);
 }
 XdpTransport::~XdpTransport() = default;
-std::string XdpTransport::ConfigureGate(TsnSubscription& tsn) {
-    auto& p = *impl_;
-    std::lock_guard<std::mutex> lock(p.gate_mutex);
-    std::vector<std::string> gateways;
-    for (const auto& entry : p.routes)
-        gateways.push_back(FormatIPv4(reinterpret_cast<const uint8_t*>(&entry.second.remote_ip)));
-#ifdef ENCOS_STATIC_MODE
-    auto result = p.session->ConfigureGate(
-        MakeGateRequest(p.interface_name, tsn, gateways, p.route.remote_port));
-    if (tsn.host_gate)
-        tsn.phase_us = result.at("phase_us").get<uint32_t>();
-    return result.value("gate_mode", "");
-#else
-    std::string mode;
-    tsn.phase_us =
-        RequestTsnGate(p.control, p.interface_name, if_nametoindex(p.interface_name.c_str()), tsn,
-                       gateways, p.route.remote_port, &mode);
-    return mode;
-#endif
-}
-
 bool XdpTransport::Send(const MotorMessages& messages) {
     return Send(0, messages);
 }
@@ -436,22 +381,25 @@ bool XdpTransport::SendPayload(unsigned slave, const std::vector<uint8_t>& paylo
     ENCOS_TRACY_ZONE("Ethernet::SendPayload");
     auto& p = *impl_;
     const auto& route = p.routes.at(slave);
-    p.Reap();
+    auto& q = *p.queues.front();
+    q.Reap();
     const auto bytes = EncodePacket(route, payload);
+    if (bytes.size() > ENCOS_XDP_FRAME_SIZE)
+        throw std::length_error("AF_XDP TX packet exceeds one frame");
     uint32_t index = 0;
-    if (p.free_tx.empty() || xsk_ring_prod__reserve(&p.tx, 1, &index) != 1) {
-        p.Kick();
+    if (q.free_tx.empty() || xsk_ring_prod__reserve(&q.tx, 1, &index) != 1) {
+        q.Kick();
         return false;
     }
-    const auto address = p.free_tx.back();
-    p.free_tx.pop_back();
-    std::memcpy(static_cast<uint8_t*>(p.memory.data) + address, bytes.data(), bytes.size());
-    auto* descriptor = xsk_ring_prod__tx_desc(&p.tx, index);
+    const auto address = q.free_tx.back();
+    q.free_tx.pop_back();
+    std::memcpy(static_cast<uint8_t*>(q.memory.data) + address, bytes.data(), bytes.size());
+    auto* descriptor = xsk_ring_prod__tx_desc(&q.tx, index);
     descriptor->addr = address;
     descriptor->len = static_cast<uint32_t>(bytes.size());
     descriptor->options = 0;
-    xsk_ring_prod__submit(&p.tx, 1);
-    p.Kick();
+    xsk_ring_prod__submit(&q.tx, 1);
+    q.Kick();
     if (!p.collect_stats)
         return true;
     p.tx_packets++;
@@ -481,90 +429,99 @@ bool XdpTransport::SendPayload(unsigned slave, const std::vector<uint8_t>& paylo
     return true;
 }
 
-std::unique_ptr<PinClockSession> XdpTransport::OpenPinClock() {
-    const auto& interface_name = impl_->interface_name;
-    const int phc = PinClockIndex(impl_->udp, interface_name);
-    return std::make_unique<PinClockSession>(impl_->clock_helper, interface_name, phc, impl_->udp);
-}
-
-MotorMessages XdpTransport::Receive(std::vector<ReceivedPinSample>* samples) {
-    ENCOS_TRACY_ZONE("Ethernet::Receive");
-    auto& p = *impl_;
-    p.Reap();
-    p.Kick();
+unsigned XdpReceiver::Drain(XdpRings& q, const void* memory, unsigned quota, MotorMessages& result,
+                            std::vector<ReceivedPinSample>* samples) {
     uint32_t index = 0;
-    const auto count = xsk_ring_cons__peek(&p.rx, 64, &index);
-    MotorMessages result;
+    const auto count = xsk_ring_cons__peek(&q.rx, quota, &index);
     for (uint32_t i = 0; i < count; i++) {
-        const auto* desc = xsk_ring_cons__rx_desc(&p.rx, index + i);
+        const auto* desc = xsk_ring_cons__rx_desc(&q.rx, index + i);
         const auto t7 = samples ? MonotonicNs() : 0;
-        if (desc->addr + desc->len > ENCOS_XDP_UMEM_SIZE)
+        if (desc->addr >= ENCOS_XDP_RX_SIZE * ENCOS_XDP_FRAME_SIZE ||
+            desc->len > ENCOS_XDP_FRAME_SIZE - (desc->addr % ENCOS_XDP_FRAME_SIZE))
             throw std::runtime_error("Invalid AF_XDP RX descriptor");
-        const auto* data = static_cast<uint8_t*>(p.memory.data) + desc->addr;
+        const auto* data = static_cast<const uint8_t*>(memory) + desc->addr;
         uint32_t source = 0;
         if (desc->len >= 30)
             std::memcpy(&source, data + 26, 4);
-        const auto peer = p.sources.find(source);
+        const auto peer = sources.find(source);
         std::vector<ReceivedPinSample> packet_samples;
-        auto messages = peer == p.sources.end()
+        auto messages = peer == sources.end()
                             ? std::optional<MotorMessages>{}
-                            : DecodePacket(p.routes.at(peer->second), data, desc->len, nullptr,
+                            : DecodePacket(routes.at(peer->second), data, desc->len, nullptr,
                                            samples ? &packet_samples : nullptr);
-        if (p.collect_stats)
-            ++p.rx_packets;
+        if (collect_stats)
+            ++q.stats.packets;
         if (messages) {
             for (auto& sample : packet_samples) {
                 sample.index += result.size();
                 sample.received_ns = t7;
                 samples->push_back(sample);
             }
-            if (p.collect_stats) {
-                p.rx_records += messages->size();
+            if (collect_stats) {
+                q.stats.records += messages->size();
                 for (const auto& message : *messages)
                     if (message.bus_idx >= 0 && message.bus_idx < 8 && message.data.len == 8 &&
                         (message.data.data[0] & 0xe0) == 0x20)
-                        p.rx_statuses[message.bus_idx]++;
+                        rx_statuses[message.bus_idx]++;
             }
-            if (p.multi)
+            if (multi)
                 for (auto& message : *messages)
                     message.bus_idx |= static_cast<int>(peer->second << 16);
             result.insert(result.end(), messages->begin(), messages->end());
-        } else if (p.collect_stats) {
-            p.rx_invalid++;
-            if (p.rx_invalid <= 3) {
+        } else if (collect_stats) {
+            q.stats.invalid++;
+            if (q.stats.invalid <= 3) {
                 std::fprintf(stderr, "AF_XDP invalid packet (%u bytes): ", desc->len);
-                const auto* bytes = static_cast<uint8_t*>(p.memory.data) + desc->addr;
+                const auto* bytes = static_cast<const uint8_t*>(memory) + desc->addr;
                 for (uint32_t n = 0; n < desc->len; n++)
                     std::fprintf(stderr, "%02x", bytes[n]);
                 std::fprintf(stderr, "\n");
             }
         }
-        p.pending_fill.push_back(desc->addr & ~static_cast<uint64_t>(ENCOS_XDP_FRAME_SIZE - 1));
+        q.pending_fill.push_back(desc->addr & ~static_cast<uint64_t>(ENCOS_XDP_FRAME_SIZE - 1));
     }
     if (count)
-        xsk_ring_cons__release(&p.rx, count);
-    while (!p.pending_fill.empty() && xsk_ring_prod__reserve(&p.fill, 1, &index) == 1) {
-        *xsk_ring_prod__fill_addr(&p.fill, index) = p.pending_fill.back();
-        p.pending_fill.pop_back();
-        xsk_ring_prod__submit(&p.fill, 1);
+        xsk_ring_cons__release(&q.rx, count);
+    while (!q.pending_fill.empty() && xsk_ring_prod__reserve(&q.fill, 1, &index) == 1) {
+        *xsk_ring_prod__fill_addr(&q.fill, index) = q.pending_fill.back();
+        q.pending_fill.pop_back();
+        xsk_ring_prod__submit(&q.fill, 1);
     }
+
+    return count;
+}
+MotorMessages XdpTransport::Receive(std::vector<ReceivedPinSample>* samples) {
+    ENCOS_TRACY_ZONE("Ethernet::Receive");
+    auto& p = *impl_;
+    p.queues.front()->Reap();
+    p.queues.front()->Kick();
+    MotorMessages result;
+    PollRxQueues(p.queues.size(), p.next, [&](size_t index, unsigned quota) {
+        auto& q = *p.queues[index];
+        const auto count = p.Drain(q, q.memory.data, quota, result, samples);
+        q.WakeRx();
+        return count;
+    });
     return result;
 }
-
 void XdpTransport::Wait(int milliseconds) {
     ENCOS_TRACY_ZONE("Ethernet::Wait");
     auto& p = *impl_;
-    pollfd descriptors[2] = {{p.socket, POLLIN, 0}, {p.wake, POLLIN, 0}};
-    const int result = poll(descriptors, 2, milliseconds);
+    const int result = poll(p.descriptors.data(), p.descriptors.size(), milliseconds);
     if (result < 0 && errno != EINTR)
         Require(false, "Poll AF_XDP");
-    if (descriptors[1].revents & POLLIN) {
-        uint64_t value = 0;
-        (void) read(p.wake, &value, sizeof(value));
+    if (result <= 0)
+        return;
+    for (const auto& descriptor : p.descriptors)
+        if (descriptor.revents & (POLLHUP | POLLERR | POLLNVAL))
+            throw std::runtime_error(
+                "AF_XDP socket or broker disconnected; check RX queues and recreate adapter");
+    if (p.descriptors.front().revents & POLLIN) {
+        eventfd_t value;
+        while (eventfd_read(p.wake, &value) < 0 && errno == EINTR) {}
     }
 }
 void XdpTransport::Notify() {
-    const uint64_t one = 1;
-    (void) write(impl_->wake, &one, sizeof(one));
+    while (eventfd_write(impl_->wake, 1) < 0 && errno == EINTR) {}
 }
 }  // namespace encos::ethernet

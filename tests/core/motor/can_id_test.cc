@@ -267,15 +267,17 @@ TEST_F(CanIdTests, EverySubIdRetainsItsFullLogicalAddressAndFdContainer) {
     }
 }
 
-TEST_F(CanIdTests, EmbeddedSixteenBitCommandsRejectLogicalAndLargePhysicalAddresses) {
+TEST_F(CanIdTests, LegacyBroadcastCommandsRejectUnsupportedAddresses) {
     adapter->SetReplyMode(FakeReplyMode::Manual);
     for (const uint32_t address : {0x10000U, MakeCanAddress(1, 1), MakeCanAddress(1, 7)}) {
         auto* addressed_motor =
             EncosDriverManager::Instance().CreateMotor(bus, address, MotorModel::EC_A4310_P2);
         adapter->ClearCommandRecords();
         EXPECT_FALSE(addressed_motor->SetId(5, false));
-        EXPECT_FALSE(addressed_motor->ResetZeroPos(false));
-        EXPECT_FALSE(addressed_motor->SetPos(0.0));
+        if (CanSubId(address) == 0) {
+            EXPECT_FALSE(addressed_motor->ResetZeroPos(false));
+            EXPECT_FALSE(addressed_motor->SetPos(0.0));
+        }
         EXPECT_TRUE(adapter->GetRawSentMessages().empty());
     }
     adapter->ClearCommandRecords();

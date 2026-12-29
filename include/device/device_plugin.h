@@ -17,6 +17,20 @@ inline constexpr std::uint32_t kDeviceDriverAbiVersion = 2u;
 /** @brief 能力位：认领整条总线，接收本总线上所有未被其它设备路由命中的帧 */
 inline constexpr std::uint32_t kDeviceCapabilityClaimBus = 0x1u;
 
+/** @brief 能力位：设备请求即时下发，不等待软同步总线提交 */
+inline constexpr std::uint32_t kDeviceCapabilityImmediateSend = 0x2u;
+
+/** @brief 能力位：设备可与电机共用总线并允许电机扫描 */
+inline constexpr std::uint32_t kDeviceCapabilityAllowMotorScan = 0x4u;
+
+/**
+ * @brief 可选的 `extern "C"` 入口 `InvokeDeviceControlV1` 的函数类型。
+ *
+ * 宿主保护设备生命周期。操作名与 JSON 参数和结果由插件定义。插件可抛出
+ * std::exception 报告失败，宿主与插件须使用兼容的 C++ ABI。
+ */
+using DeviceControlV1 = void(Device&, const char*, const nlohmann::json&, nlohmann::json&);
+
 /**
  * @brief 整总线标识符：表示"使用整个 CAN 总线"的哨兵路由 ID
  *

@@ -85,7 +85,7 @@ BaseAdapter* EncosDriverManager::CreateAdapter(const std::string& adapter_type,
     }
     const std::string extend_json = extend.dump();
     const std::string update_json = extend.empty() ? std::string{} : extend_json;
-    auto* adapter = CreateAdapterWithFactory(interface_name, update_json, [=]() {
+    auto* adapter = CreateTypedAdapter(adapter_type, interface_name, update_json, [=]() {
         platform::LockGuard<platform::Mutex> lock(plugin_loader_mutex);
         const auto* definition = FindPluginDefinition(adapter_type);
         if (definition == nullptr || definition->create == nullptr) {
@@ -115,6 +115,19 @@ void SetPluginPath(const std::string& path) {
         CreateLogger("PluginLoader", LogLevel::Warn)
             ->warn("SetPluginPath() is ignored in static mode because adapters are built in.");
     });
+}
+
+void SetPluginPath(const std::string& path, bool /*include_system_device_plugins*/) {
+    SetPluginPath(path);
+}
+
+std::vector<std::string> GetControllableDeviceTypes() {
+    return {};
+}
+
+nlohmann::json InvokeDeviceControl(Device* /*device*/, const std::string& /*operation*/,
+                                   const nlohmann::json& /*args*/) {
+    throw std::runtime_error("Device plugin control requires a dynamic plugin");
 }
 
 std::vector<std::string> GetAvailableAdapterTypes() {

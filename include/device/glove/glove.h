@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -59,8 +60,18 @@ public:
     ~Glove();
 
     /**
+     * @brief 设置当前设备的状态缓存超时，各编码器独立计时，不影响校准等待时间。
+     * @param timeout 超时时间，默认 0 ms，0 表示关闭时间限制。
+     * @throws std::invalid_argument 超时时间为负数。
+     */
+    void SetStatusTimeout(std::chrono::milliseconds timeout);
+
+    /** @brief 获取当前设备的状态缓存超时，0 表示关闭时间限制。 */
+    std::chrono::milliseconds GetStatusTimeout() const;
+
+    /**
      * @brief 获取最近一次合法接收的手套状态快照
-     * @return 各编码器的最近状态；从未收到合法帧或最近状态无效时为 nullopt
+     * @return 各编码器的最近状态；从未收到合法帧、最近状态无效或过期时为 nullopt
      */
     GloveStatus GetStatus();
 

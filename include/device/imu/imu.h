@@ -75,6 +75,16 @@ public:
     ~Imu();
 
     /**
+     * @brief 设置当前设备的状态缓存超时，各类 IMU 帧独立计时。
+     * @param timeout 超时时间，默认 1000 ms，0 表示关闭时间限制。
+     * @throws std::invalid_argument 超时时间为负数。
+     */
+    void SetStatusTimeout(std::chrono::milliseconds timeout);
+
+    /** @brief 获取当前设备的状态缓存超时，0 表示关闭时间限制。 */
+    std::chrono::milliseconds GetStatusTimeout() const;
+
+    /**
      * @brief 获取 IMU 状态快照
      * @return IMU 状态
      */

@@ -61,6 +61,30 @@ class DriverManagerHotPathTest : public DriverManagerTest {};
 
 unsigned DriverManagerTest::next_id_ = 0;
 
+TEST_F(DriverManagerTest, ConflictingTypeCannotJoinPendingFactoryAndFailureReleasesName) {
+    const auto name = NextManagerTestName("pending-type");
+    std::promise<void> entered, release;
+    auto start = std::async(std::launch::async, [&] {
+        return DriverManagerTestAccess::CreateTyped("Ethernet", name, [&]() -> BaseAdapter* {
+            entered.set_value();
+            release.get_future().wait();
+            throw std::runtime_error("simulated startup failure");
+        });
+    });
+    entered.get_future().wait();
+    auto create = [&] {
+        return DriverManagerTestAccess::CreateTyped("EthernetUdp", name, [&] {
+            return new TestAdapter(name);
+        });
+    };
+    auto conflict = std::async(std::launch::async, create);
+    EXPECT_EQ(conflict.wait_for(kAsyncReadyTimeout), std::future_status::ready);
+    release.set_value();
+    EXPECT_THROW(conflict.get(), std::runtime_error);
+    EXPECT_THROW(start.get(), std::runtime_error);
+    EXPECT_NE(create(), nullptr);
+}
+
 class ReusedAddressTestAdapter final : public TestAdapter {
 public:
     using TestAdapter::TestAdapter;

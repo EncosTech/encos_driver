@@ -18,6 +18,7 @@
 #include "device/motor/math_utils.h"
 #include "device/motor/motor_impl.h"
 #include "device/motor/pack_helper.h"
+#include "device/status_timeout.h"
 #include "encos/driver_manager.h"
 #include "platform/delay.h"
 #include "platform/wait.h"
@@ -263,6 +264,9 @@ void Motor::OnMessage(const MotorPackMsg& message) {
     if (decoded.error != MotorError::NoResponse) {
         {
             platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+            const auto now = std::chrono::steady_clock::now();
+            impl_->ExpireStatusLocked(now);
+            impl_->last_status_update = now;
             decoded.position =
                 FilterStatusValue(decoded.position, impl_->last_accepted_status.position,
                                   impl_->status_filter_samples.position,
@@ -500,8 +504,26 @@ std::optional<MotorStatus> Motor::GetStatus(int life_cycle_deduction) {
     return GetStatusImpl(life_cycle_deduction);
 }
 
+void Motor::Impl::ClearStatusLocked() {
+    status.reset();
+    status_filter_samples.position.clear();
+    status_filter_samples.current.clear();
+    status_filter_samples.motor_temperature.clear();
+    status_filter_samples.mos_temperature.clear();
+    last_accepted_status = {};
+}
+
+void Motor::Impl::ExpireStatusLocked(std::chrono::steady_clock::time_point now) {
+    if (status && detail::StatusExpired(now, last_status_update, state_timeout)) {
+        ClearStatusLocked();
+    }
+}
+
 std::optional<MotorStatus> Motor::GetStatusImpl(int life_cycle_deduction) {
     platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    if (impl_->state_timeout.count() > 0) {
+        impl_->ExpireStatusLocked(std::chrono::steady_clock::now());
+    }
     if (!impl_->status) {
         return std::nullopt;
     }
@@ -511,19 +533,24 @@ std::optional<MotorStatus> Motor::GetStatusImpl(int life_cycle_deduction) {
                                        ? 0
                                        : impl_->status_life_cycle - life_cycle_deduction;
         if (impl_->status_life_cycle <= 0) {
-            impl_->status.reset();
-            impl_->status_filter_samples.position.clear();
-            impl_->status_filter_samples.current.clear();
-            impl_->status_filter_samples.motor_temperature.clear();
-            impl_->status_filter_samples.mos_temperature.clear();
-            impl_->last_accepted_status.position = std::numeric_limits<float>::quiet_NaN();
-            impl_->last_accepted_status.current = std::numeric_limits<float>::quiet_NaN();
-            impl_->last_accepted_status.motor_temperature = std::numeric_limits<float>::quiet_NaN();
-            impl_->last_accepted_status.mos_temperature = std::numeric_limits<float>::quiet_NaN();
+            impl_->ClearStatusLocked();
         }
     }
     return status;
 }
+
+void Motor::SetStatusTimeout(std::chrono::milliseconds timeout) {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
+    detail::ConfigureStatusTimeout(*impl_, timeout);
+}
+
+std::chrono::milliseconds Motor::GetStatusTimeout() const {
+    auto operation =
+        EncosDriverManager::Instance().AcquireDeviceOperation(const_cast<Motor*>(this));
+    platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    return impl_->state_timeout;
+}
+
 void Motor::SetOnStatus(std::function<void(const MotorStatus&)> callback) {
     auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
     SetOnStatusImpl(std::move(callback));

@@ -188,9 +188,9 @@ set(ENCOS_PLUGIN_STATIC_FACTORY_EXTEND "encos::MyDevAdapter::CreateWithExtend")
 - **认识但无法生效的字段**：取值等于其标准默认值时容忍并忽略，否则报错。例如 SLCAN 支持 classic CAN，`{"sample_point": 0.765}` 被容忍，而 `{"sample_point": 0.8}` 抛异常——这样一份"全用标准默认值"的信封可以原样喂给 CAN 与 SLCAN。
 - **未知总线报错**：`buses` 指向该适配器不存在的总线（单总线适配器收到 `"1:0"`、Ethernet 收到未发现从站的键）时抛异常。
 - **字段类型或取值非法报错**，不静默取近似值；缺省才回落默认值。
-- **适配器身份仍只由 `interface_name` 决定**。同一接口名再次创建时命中缓存；此时新 extend 中
-  **`buses` 的条目**会经 `BaseAdapter::UpdateBusExtend` 增量应用到既有实例，**顶层公共参数**
-  无法重新应用，被忽略并记录警告（见 §3.2）。
+- **相同接口名仅允许一个插件类型**。同类型请求复用实例。不同类型会在创建或更新前报错，先调用 `DeleteAdapter` 释放旧实例再切换。
+  宿主通过 `BaseAdapter::UpdateBusExtend` 增量应用 `buses` 的条目，通常会忽略顶层公共参数并记录警告。
+  EtherCAT 的 `cycle_period_us` 和总线级 `slots` 仅限新建实例，传给已有实例会报错。
 - **同一概念在不同插件上使用同名同量纲字段**。例如 Can 与 Ethernet 都是 CAN 总线时序，统一用 `bitrate`、`sample_point`、`dbitrate`、`dsample_point`，采样点为 0-1 小数。
 - **配置在 `MakeAdapter` 时传入、不经 `GetBus`**：适配器在构造函数里就配好接口，因此 `GetBus` 保持非虚、签名不变。已存在实例的总线级增量配置走 `BaseAdapter::UpdateBusExtend`，不经 `GetBus`。
 
@@ -211,10 +211,93 @@ IGH 在激活主站前也将该周期告知主站库，用于其发送预算和�
 
 配置表示目标周期，不保证操作系统能达到相应实时频率。周期应与从站处理能力及看门狗超时匹配；
 Ethercat 的 `watchdog_timeout_ms` 可单独配置，设置周期不会自动调整它，IGH 也不会自动更改从站看门狗。
+使用 SOEM 且存在 PDO 输出时，目标周期必须短于看门狗超时（默认 100 ms），否则初始化失败。
+纯输入从站不受该限制。详见 [SOEM 周期与状态监测](../plugins/adapter/ethercat/README.md#pdo-周期与状态监测)。
+
+### 8CAN 动态 PDO 槽位
+
+在 `MakeAdapter` 的第五个参数 `extend` 中，按 `buses["从站:通道"].slots` 指定槽数。
+从站位置和物理 CAN 通道号从 0 开始。每路只能填写 0～20 的整数，0 表示关闭。
+**每个 8CAN 网关至少启用一条通道。** 驱动在写入 SDO 前拒绝全零目标。
+
+动态网关在创建和重连时，**未指定 `slots` 的每条通道都使用 10 槽**，此前关闭的通道也会重新启用。
+省略整个扩展配置即可请求所有动态网关每路 10 槽。
+
+```cpp
+auto* adapter = encos::MakeAdapter("Ethercat", "eth0");
+```
+
+也可在创建时分别设置槽数和 CAN 时序。下例将从站 0 的 CAN0 设为 6 槽并指定时序，
+关闭 CAN1，将 CAN2 设为 20 槽。CAN3～CAN7 使用默认 10 槽，单方向共 1064 字节。
+
+```cpp
+const auto extend = nlohmann::json::parse(R"({
+    "cycle_period_us": 1000,
+    "buses": {
+        "0:0": {"slots": 6, "bitrate": 1000000, "dbitrate": 5000000},
+        "0:1": {"slots": 0},
+        "0:2": {"slots": 20}
+    }
+})");
+auto* adapter = encos::MakeAdapter("Ethercat", "eth0", "", encos::LogLevel::Info, extend);
+auto* can2 = adapter->GetBus(0, 2);
+```
+
+多从站可以独立配置。下面的 `extend` 让从站 0 仅启用 CAN7 的一个槽，并将从站 1 的 CAN2
+设为 4 槽。其余未指定的动态通道使用默认值。
+
+```json
+{
+  "buses": {
+    "0:0": {"slots": 0}, "0:1": {"slots": 0}, "0:2": {"slots": 0}, "0:3": {"slots": 0},
+    "0:4": {"slots": 0}, "0:5": {"slots": 0}, "0:6": {"slots": 0}, "0:7": {"slots": 1},
+    "1:2": {"slots": 4}
+  }
+}
+```
+
+- **固定网关**沿用固件的每路 8 槽或 10 槽。显式配置必须与对应通道的固定值一致。
+- **CAN 时序独立配置**。仅指定槽数不会触发时序写入。顶层公共时序跳过关闭通道，
+  同一通道同时设置 `slots: 0` 和显式时序会报错。启用通道仍可按 §3.2 增量更新时序。
+- **物理编号保持不变**。`GetBuses()` 只列出启用通道，键为 `(slave_idx << 16) | channel`。
+  零槽通道不收发 CAN 帧，显式访问或扫描会抛出 `std::out_of_range`。
+- **更改槽数须重建适配器**。顶层 `slots`、`UpdateBusExtend` 或命中缓存的 `MakeAdapter`
+  均不能指定槽数。先停止所有使用者的收发，调用 `encos::DeleteAdapter(adapter)` 并确认成功，
+  再用新的 `extend` 创建实例。原有 Bus 和设备指针随旧实例失效。
+
+主站在 PRE-OP 读取双向分配表及其引用的映射，逐通道核对目标。槽数相同则保留当前映射，
+包括逐通道配置的八个 10。不同则更新并回读验证，板上已有全零布局时也会恢复为有效目标。
+写入或回读失败时尝试回滚并停止业务发送。布局仅保存在网关 RAM 中，网关重启后恢复默认四块映射。
+重连后用 `Ok()` 确认链路状态并重新枚举总线。
+
+使用 IgH 时将类型和接口名换为 `"EthercatIGH"` 和主站编号（如 `"0"`）。同一 EtherCAT 网络只运行一个主站。
+Node 原生包也支持按总线配置槽数，详见 [Node API](../npm-native/API.md#ethercat-8can-layouts)。
+
+#### 容量与主站限制
+
+每槽占 14 字节，可传输 8 字节 CAN 数据。CAN FD 下行长帧须在连续两周期内发完，所需槽数为
+`(length + 7) / 8`（整数除法）。例如 64 字节需要 8 槽，每周期只有 3 槽时驱动会拒绝整帧并记录错误。
+每周期 4 槽可分两周期传输，8 槽可在一周期内传完。
+
+| 插件 | 单个动态网关的每方向容量 |
+| --- | --- |
+| `Ethercat` | 最多 160 槽（2240 字节），由 SOEM 分段 |
+| `EthercatIGH` | 当前插件按单个 FMMU 1486 字节限制校验，最多 106 槽（1484 字节），107 槽起报错 |
+
+SOEM 默认使用 LRW 合并读写，并遵守从站声明的 LRW 限制。单台 8CAN 每路 6 槽时，
+双向 PDO 共 1344 字节，可放入一个 LRW 数据报。每路 10 槽时双向共 2240 字节，需分段。
+SOEM 决定分段位置，允许数据报边界落在 14 字节槽内。驱动按连续的过程数据区访问各通道。
+从站声明禁止 LRW 时，若原生首条 LRD 追加时钟数据报后超长，驱动在交换前报错。
+参见[离线分段结果与限制](../plugins/adapter/ethercat/README.md#原生映射的离线验证)。
+
+IgH 扫描不到 SM2 或 SM3 时，请检查内核主站的 SII 读取上限。网关描述约需 9244 个字，建议
+`EC_MAX_SII_SIZE >= 16384`。SOEM 满槽验证建议先设置 `cycle_period_us` 为 `5000`。
+固件 1.1.0 在 1 ms 满槽测试中曾出现周期超时和重复输入快照，可检查 `0x1C32:12` 和
+`0x1C33:12` 的周期超时计数。
 
 ### 3.2 已初始化实例的总线增量更新（`UpdateBusExtend`）
 
-适配器身份只由 `interface_name` 决定，因此同一进程内第二次 `MakeAdapter` 会命中缓存返回上一次
+同一进程内使用相同类型与 `interface_name` 再次调用 `MakeAdapter` 会命中缓存并返回上一次
 的实例。但不同消费者可能只知道自己那几路总线的参数，于是有了按总线增量更新的入口：
 
 ```cpp
@@ -223,9 +306,8 @@ virtual bool UpdateBusExtend(const std::string& extend_json);
 
 宿主在命中缓存且新 extend 非空时自动调用它；消费者也可以直接调用。契约：
 
-- **只应用 `buses` 中显式点名的总线**，其余总线一律不动。顶层公共参数作用于全部总线，无法在
-  既有实例上安全地重新应用（会连带改掉其他消费者正在用的总线），因此**忽略并记录警告**——
-  注意这与初始化路径“顶层字段作用于全部总线”不同。
+- **只应用 `buses` 中显式点名的总线**，其余总线一律不动。对已有实例，插件忽略顶层公共时序参数
+  并记录警告。EtherCAT 插件会在更新前拒绝 `cycle_period_us` 和总线级 `slots`。
 - **部分更新按字段合并到该总线的当前生效值**，而不是插件的内置默认值。只写
   `{"bitrate": 250000}` 不会把采样点重置回默认。插件需要自己缓存“当前生效时序”作为合并种子。
 - **不做跨总线回滚**：某条总线失败即抛异常，已成功的总线保持新配置。
@@ -239,7 +321,7 @@ virtual bool UpdateBusExtend(const std::string& extend_json);
 
 | 插件 | 运行期总线重配 |
 | --- | --- |
-| `Ethernet`、`Ethercat`、`EthercatIGH`、`GsUsb` | 支持（`buses` 增量） |
+| `Ethernet`、`EthernetUdp`、`Ethercat`、`EthercatIGH`、`GsUsb` | 支持（`buses` 增量） |
 | `Can`、`Slcan`、`UsbSerial`、`RelayWs`、`Fake` | 不支持，走默认空实现 |
 
 `Can` 不支持的取舍：动态模式下主进程没有 `CAP_NET_ADMIN`，位时序由一次性的 fd broker 子进程用
@@ -393,6 +475,13 @@ encos::DeleteAdapter(adapter);      // 级联释放总线、电机与设备
 
 删除会阻止新的公开方法进入并等待在飞调用与接收回调排空；删除后不得再访问旧指针。
 
+动态设备插件可导出 C linkage 入口 `InvokeDeviceControlV1`，签名由
+`encos::DeviceControlV1` 定义。入口通过输出引用返回 JSON，具体操作名和参数由插件定义。
+调用方通过 `encos::InvokeDeviceControl` 进入，宿主在整个调用期间保护设备生命周期。插件入口
+可抛出标准异常向调用方报告失败。若插件的发送请求需要立即下发，可通过
+`kDeviceCapabilityImmediateSend` 申请即时发送通道。
+按地址收发且可与普通电机共用总线的插件可声明 `kDeviceCapabilityAllowMotorScan`。
+
 ## 7. 基于 DEB 安装编写插件（无需驱动源码）
 
 安装 `libencosdriver` 后即可在**没有驱动源码**的环境编写插件。一个插件工程涉及**三个 CMake
@@ -511,7 +600,7 @@ EtherCAT / IGH 每槽仍为 14 字节，其中数据区为 8 字节。CAN FD 网
 GsUsb 的 CAN FD 收发支持最多 64 字节，经典 CAN 仍最多 8 字节。DLC 使用标准映射，
 非标准 FD 长度向上补零到 12、16、20、24、32、48 或 64 字节；接收 `len` 为线上长度。
 例如发送 9 字节时 DLC 为 9，接收长度为 12 字节，末尾 3 字节为零。需要设备支持 CAN FD。
-Ethernet / RelayWs 支持 EMR1 与 [EMR2](emr2.md)：默认自动协商，旧设备继续使用 EMR1（最多 8 字节），
+Ethernet / [EthernetUdp](../plugins/adapter/ethernetUdp/README.md) / RelayWs 支持 EMR1 与 [EMR2](emr2.md)：默认自动协商，旧设备继续使用 EMR1（最多 8 字节），
 确认支持 EMR2 后可传输最多 64 字节，并按完整记录拆包。UsbSerial 和 SLCAN 仍最多 8 字节。
 不支持的超长消息会被拒绝；内部容量扩大不会自动改变协议或硬件能力。
 

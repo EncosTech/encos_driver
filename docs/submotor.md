@@ -88,9 +88,26 @@ Motor 内部不再将地址截断为 16 位。Port 的通配 ID 改用独立标�
 集合包需要支持 64 字节的 CAN FD 链路，包括 SocketCAN、GsUsb、使用 EMR2 的 Ethernet/RelayWs，
 以及固件支持固定小槽分片的 EtherCAT CAN FD 网关。见 [EtherCAT 通信协议](ethercat_protocol.md)。
 
-现有 `SetId`、`SetPos`、`ResetZeroPos` 使用包含 16 位设备地址的广播协议；子设备或超过
-16 位的物理地址调用这些操作会返回 false，而不是截断地址发送。存在已注册子电机时，Bus 的
-全体重置 ID 和自动分配 ID 同样返回 false。常规扫描仍面向旧设备，不自动发现七个子 ID。
+## 子电机标零
+
+仅当子 ID 为 1–7 时，`SetPos(rad)` 和 `ResetZeroPos(wait_for_ack)` 使用 `F0 40`。
+物理 ID 必须是 11 位标准帧地址。驱动把指令放入目标子 ID 对应的 CAN FD 槽位，
+其他槽位 DLC 为 0。扩展帧或 RTR 请求返回 `false`，不会退回广播命令。
+
+| 调用 | 槽内 DLC | 槽内数据 |
+| --- | --- | --- |
+| `ResetZeroPos()` 或 `SetPos(0)` | 2 | `F0 40` |
+| `SetPos(π/6)` | 6 | `F0 40 00 00 F0 41` |
+| `SetPos(-π/6)` | 6 | `F0 40 00 00 F0 C1` |
+
+非零角度按输出轴的度数编码为小端 IEEE 754 float32。成功后固件保存到 Flash。
+等待确认时，驱动只接受同一总线、地址、槽位和帧格式的 8 字节应答。
+`F1 60` 表示成功，`F1 40` 表示失败。其后为大端的 `M_ZERO`、`OUT_ZERO` 各 3 字节，
+当前布尔接口不返回这两个值。超时返回 `false`，不自动重发。超时无法证明 Flash 未写入，
+再次操作前应先读回位置。`ResetZeroPos(false)` 不等待应答，返回值不代表写入已确认。
+
+普通电机保留 16 位地址的 `0x7FF` 广播标零。子电机仍不支持 `SetId`，存在已注册
+子电机时，Bus 的全体重置 ID 和自动分配 ID 同样返回 false。常规扫描不自动发现子 ID。
 
 此次修改包含 C++ ABI 变化（Motor 接口、Port 布局），应用和插件应使用同一版本重新编译。
 自动化测试不能替代真实集合设备固件的零槽语义、CAN FD 填充和控制时序联调。

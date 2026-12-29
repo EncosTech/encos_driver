@@ -95,3 +95,10 @@ TEST(StaticPluginTests, ExtendRejectsABusTheAdapterDoesNotHave) {
         EXPECT_THAT(std::string(error.what()), ::testing::HasSubstr("has no bus"));
     }
 }
+
+TEST(StaticPluginTests, RejectsConflictingTypesBeforeLoadingFactory) {
+    auto* first = encos::MakeAdapter("Fake", "occupied");
+    EXPECT_THROW(encos::MakeAdapter("Slcan", "occupied"), std::runtime_error);
+    EXPECT_EQ(first, encos::MakeAdapter("Fake", "occupied"));
+    EXPECT_TRUE(encos::DeleteAdapter(first));
+}

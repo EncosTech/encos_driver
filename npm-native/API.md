@@ -14,6 +14,7 @@ All names below are methods unless marked as exported constants/types. `runtime`
 | `MakeAdapter`, manager `CreateAdapter` (both overloads) | `runtime.createAdapter({type, interfaceName, loggerName?, logLevel?, extend?})` / `runtime.createAdapter` |
 | `SetPluginPath` | `runtime.setPluginPath(path)` / `runtime.setPluginPath` |
 | `GetAvailableAdapterTypes`, `GetAvailableInterface` | `runtime.getAvailableAdapterTypes()`, `runtime.getAvailableInterface(type)` |
+| `GetAvailableDeviceTypes`, `GetControllableDeviceTypes` | `runtime.getAvailableDeviceTypes(requireControl = false)` |
 | `ClearLogger` | `runtime.clearLogger()` |
 | `BaseAdapter::GetBus` (both overloads) | `adapter.getBus(index)` / `adapter.getBus(slaveIndex, busIndex)` |
 | `GetBuses`, `GetGlove`, `Ok`, `GetInterfaceName` | `adapter.getBuses(): Map`, `getGlove(slaveIndex)`, `ok()`, `getInterfaceName()` |
@@ -28,6 +29,7 @@ All names below are methods unless marked as exported constants/types. `runtime`
 | `Bus::GetMotor` (six overloads), manager `CreateMotor` frame flags | `await bus.getMotor(index, modelOrOptionsOrPropertiesOrCanFd?, canfd?)`; options `{model?, properties?, canfd?, frameFlags?}` |
 | `GetBattery`, `GetImu`, `GetPms` | `bus.getBattery(index)`, `getImu(index)`, `getPms()` |
 | `GetDexHand` | `bus.getDexHand(baseId = 1)` |
+| `Bus::GetDevice`, `InvokeDeviceControl`, `DeleteDevice` | `bus.getDevice(type, config = {})`, `device.invoke(operation, parameters = {})`, `await device.invokeAsync(operation, parameters = {})`, `device.dispose()` |
 | `SelectMotor`, `GetMotors` | `bus.selectMotor(index)` (undefined when absent), `bus.getMotors(): Map` |
 | `ScanMotors`, `DetectExternalDevice`, `ResetMotorsId` | `await bus.scanMotors()`, `detectExternalDevice()`, `resetMotorsId(waitForAck = true)` |
 | `HasExternalDevice`, `StartImu`, `StopImu` | `bus.hasExternalDevice()`, `startImu()`, `stopImu()` |
@@ -36,6 +38,44 @@ All names below are methods unless marked as exported constants/types. `runtime`
 | Built-in `Delete*` / `Destroy*` | Corresponding wrapper `.dispose()`; runtime `.dispose()` releases its entire scope |
 
 Wrapper caches reuse live handles. Native motor `index` is queried from the manager so ID migration is visible. Disposal invalidates native handles and descendants; repeated local disposal is idempotent.
+
+External device plugins define their control operation names, parameters and results. On Linux, the default Node runtime also looks in system installation directories for device plugins. Passing `pluginPath` uses that directory for plugin discovery.
+
+### EtherCAT 8CAN layouts
+
+Set `slots` on individual buses when creating an `Ethercat` or `EthercatIGH` adapter.
+Keys such as `'0:2'` specify the zero-based station and physical CAN channel.
+Each dynamic gateway starts with a target of 10 slots per channel, then applies the requested overrides.
+Startup and reconnection can therefore re-enable previously disabled channels.
+Matching layouts are reused without rewriting the mapping.
+
+```ts
+import { createEncosRuntime } from '@encos/encos-driver-native'
+
+const extend = {
+  cycle_period_us: 1000,
+  buses: {
+    '0:0': { slots: 6, bitrate: 1000000, dbitrate: 5000000 },
+    '0:1': { slots: 0 },
+    '0:2': { slots: 20 },
+  },
+}
+const runtime = await createEncosRuntime()
+try {
+  const adapter = runtime.createAdapter({ type: 'Ethercat', interfaceName: 'eth0', extend })
+  console.log([...adapter.getBuses().keys()])
+} finally {
+  runtime.dispose()
+}
+```
+
+Station 0 uses `[6, 0, 20, 10, 10, 10, 10, 10]` on a dynamic gateway. Use `getBus(0, 2)` for CAN2. `getBuses()` skips CAN1, and accessing CAN1 explicitly throws.
+
+- Use integers from 0 to 20. A zero disables the channel. Keep at least one channel enabled per gateway. A fixed gateway keeps its firmware layout and accepts only matching explicit slot counts.
+- Slot counts alone do not request CAN timing changes. Common timing skips disabled channels. Supplying explicit timing on a disabled channel fails.
+- At creation, integer Numbers and BigInts work for `slots`, `bitrate`, `dbitrate` and the top-level `cycle_period_us` (1–1000000, default 1000).
+- Slot counts describe capacity per PDO cycle. The SOEM plugin allows up to 160 slots per gateway and uses SOEM's native segmentation. The IgH plugin limits each gateway to 106 slots. Check `adapter.ok()` for link health and enumerate buses again after reconnection.
+- To change slots or period, release the adapter and its descendants and create it again. Both options are rejected on cache hits and in `updateBusExtend`.
 
 ## Motor
 
@@ -69,6 +109,7 @@ The complete `MotorParameter` enum and typed results are exported: Position=1, S
 
 | C++ surface | JavaScript surface |
 | --- | --- |
+| Motor, Battery, IMU, PMS, Glove `SetStatusTimeout`, `GetStatusTimeout` | `setStatusTimeout(timeoutMs)`, `getStatusTimeout(): number` (integer milliseconds, 0–2147483647) |
 | Battery `GetStatus`, `SendPassiveCommands`, `ClearFault`, `RequestCharging`, `AllowDischarge` | Existing `getStatus`, `sendPassiveCommands`, `clearFault`, `requestCharging`, `allowDischarge` |
 | Battery `SetOnStatus`, `BatteryError::AnyError` | `battery.setOnStatus(callbackOrNull)`, exported `batteryHasAnyError(error)` |
 | IMU `GetStatus`, `SetOnStatus` | `imu.getStatus()`, `imu.setOnStatus(callbackOrNull)` |
@@ -77,6 +118,8 @@ The complete `MotorParameter` enum and typed results are exported: Position=1, S
 | Glove `GetStatus`, `SetOnStatus` | `glove.getStatus()` (5×10 optional angles), `setOnStatus(callbackOrNull)` |
 | Glove `CalibrateAll`, `CalibrateByMask` | `await glove.calibrateAll()`, `await glove.calibrateByMask(fingerIndex, encoderMask)` |
 | `ENCOS_GLOVE_CALI_E` | `gloveCalibrationEncoderMask(index)` |
+
+Status timeouts apply per device. IMU and battery default to 1000 ms, PMS to 2000 ms, motor and glove to 0 (no time limit). The timer applies independently to each IMU or battery group and glove encoder. PMS needs all three groups. Motor read-count expiry remains independent. Poll `getStatus()` to detect complete silence because expiry alone does not trigger a callback.
 
 Named data types cover every C++ field: MotorProperties, Range, KpKi, KpKd, MotorEncoderAngle, all feedback forms, BatteryState/Temp/Error/ActiveCommands/PassiveCommands/Status, ImuAcceleration/AngularVelocity/EulerAngle/Quaternion/Status, PmsStatus and GloveStatus. Existing `*StatusResult` types are retained. Missing optional groups/angles are undefined. PMS expiry and Glove whole-hand callback aggregation follow the core implementation.
 
@@ -113,7 +156,7 @@ Full native snapshots include ranges/brake/firmware version, optional firmware p
 
 ## Constants and lifecycle
 
-All 72 MotorModel values are generated from the C++ CSV by `npm/scripts/generate-models.mjs`. All MotorParameter, MotorError, MotorStopMode, MotorCommunicationMode, FakeReplyMode, FakeWritePolicy, FakeCommandKind, PmsCommand and Glove enums are exported with their exact numeric values. Model conversion/range helpers are runtime methods. CAN frame constants/validation helpers, message types/equality and decoded tolerances are exported.
+All MotorModel values are generated from the C++ CSV by `npm/scripts/generate-models.mjs`. All MotorParameter, MotorError, MotorStopMode, MotorCommunicationMode, FakeReplyMode, FakeWritePolicy, FakeCommandKind, PmsCommand and Glove enums are exported with their exact numeric values. Model conversion/range helpers are runtime methods. CAN frame constants/validation helpers, message types/equality and decoded tolerances are exported.
 
 Callbacks are delivered on the owning JavaScript event loop, never directly on native receive threads. Null unregisters the handler. Replacement, parent disposal, runtime disposal and Worker termination invalidate callback registrations and stale queued deliveries. JavaScript callbacks may initiate asynchronous work or disposal without executing on the C++ receive thread.
 

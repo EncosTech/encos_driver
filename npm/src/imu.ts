@@ -3,7 +3,7 @@
 
 import type { ImuStatus, StatusCallback } from './native-types.js'
 import { NumericBuffer } from './backend.js'
-import { assertOk } from './native.js'
+import { assertOk, getStatusTimeout, setStatusTimeout } from './native.js'
 import type { BusWrapper } from './bus.js'
 import type { ImuStatusResult } from './types.js'
 
@@ -20,6 +20,16 @@ export class ImuWrapper {
     this.handle = handle
     this.index = index
     this.disposed = false
+  }
+
+  /** 状态缓存超时，单位为毫秒，0 关闭时间限制。 */
+  setStatusTimeout(timeoutMs: number): void {
+    this.#assertLive()
+    setStatusTimeout(this.runtime, this.handle, timeoutMs)
+  }
+  getStatusTimeout(): number {
+    this.#assertLive()
+    return getStatusTimeout(this.runtime, this.handle)
   }
 
   getStatus(): ImuStatusResult {

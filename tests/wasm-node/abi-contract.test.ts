@@ -44,6 +44,7 @@ const exportedFunctions = [
   'encos_fake_set_reply_mode',
   'encos_get_last_error_code',
   'encos_get_last_error_message',
+  'encos_get_status_timeout',
   'encos_get_version',
   'encos_imu_get_status',
   'encos_motor_cur_control',
@@ -58,6 +59,7 @@ const exportedFunctions = [
   'encos_motor_spd_control',
   'encos_serial_port_closed',
   'encos_serial_port_receive',
+  'encos_set_status_timeout',
 ] as const
 
 test('C ABI export snapshot preserves the Adapter-only disposal boundary', async () => {
@@ -106,4 +108,30 @@ test('control ABI keeps Promise wrappers and five-value/five-meta result layout'
 
   adapter.dispose()
   runtime.dispose()
+})
+
+test('passive status timeouts are in milliseconds and scoped to each device', async () => {
+  const runtime = await createEncosRuntime()
+  try {
+    const adapter = runtime.createFakeAdapter({ interfaceName: 'timeout-abi' })
+    adapter.fake.seedMotor(0, 1, MotorModel.EC_A4310_P2)
+    const bus = adapter.getBus(0)
+    const motor = await bus.getMotor(1, MotorModel.EC_A4310_P2)
+    const imu = bus.getImu(0)
+    const battery = bus.getBattery(0)
+    expect(imu.getStatusTimeout()).toBe(1000)
+    expect(motor.getStatusTimeout()).toBe(0)
+    imu.setStatusTimeout(20)
+    expect(imu.getStatusTimeout()).toBe(20)
+    expect(battery.getStatusTimeout()).toBe(1000)
+    for (const bad of [-1, 1.5, NaN, 2 ** 31]) {
+      expect(() => imu.setStatusTimeout(bad)).toThrow(RangeError)
+    }
+    motor.setStatusTimeout(30)
+    expect(motor.getStatusTimeout()).toBe(30)
+    battery.setStatusTimeout(0)
+    expect(battery.getStatusTimeout()).toBe(0)
+  } finally {
+    runtime.dispose()
+  }
 })

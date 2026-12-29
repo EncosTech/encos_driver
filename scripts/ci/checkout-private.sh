@@ -22,9 +22,31 @@ esac
 ASKPASS
 chmod 700 "$askpass"
 export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
-if [[ ${1:-submodules} == igh ]]; then
-    git -c credential.helper= clone --depth 1 https://git.in.encos.cn/EncosRobotics-Stack/ethercat.git ethercat
-else
-    git submodule sync --recursive
-    git -c credential.helper= submodule update --init --recursive
-fi
+joy_repository=https://git.in.encos.cn/bismarckkk/encos_driver_joy_plugin.git
+case "${1:-submodules}" in
+    igh)
+        git -c credential.helper= clone --depth 1 https://git.in.encos.cn/EncosRobotics-Stack/ethercat.git ethercat
+        ;;
+    joy-revision)
+        ref=$(git -c credential.helper= -c http.followRedirects=false ls-remote --exit-code \
+            "$joy_repository" refs/heads/main)
+        read -r revision _ <<< "$ref"
+        [[ $revision =~ ^[0-9a-f]{40}$ ]]
+        printf 'Resolved Joy main to %s\n' "$revision" >&2
+        printf 'revision=%s\n' "$revision"
+        ;;
+    joy)
+        destination=${2:?Usage: checkout-private.sh joy DESTINATION REVISION}
+        revision=${3:?Missing Joy revision}
+        [[ $revision =~ ^[0-9a-f]{40}$ ]]
+        git init -q "$destination"
+        git -C "$destination" -c credential.helper= -c http.followRedirects=false fetch --depth 1 \
+            "$joy_repository" "$revision"
+        git -C "$destination" checkout --detach FETCH_HEAD
+        [[ $(git -C "$destination" rev-parse HEAD) == "$revision" ]]
+        ;;
+    *)
+        git submodule sync --recursive
+        git -c credential.helper= submodule update --init --recursive
+        ;;
+esac

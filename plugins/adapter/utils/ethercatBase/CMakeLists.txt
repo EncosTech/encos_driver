@@ -8,6 +8,7 @@ set(CMAKE_CXX_STANDARD 17)
 
 add_library(EthercatBaseHandle STATIC
     ethercat_base_handle.cc
+    ethercat_pdo_layout.cc
 )
 target_link_libraries(EthercatBaseHandle PUBLIC
     EncosMotorDriverBase
@@ -36,6 +37,7 @@ set_target_properties(EthercatBaseHandle PROPERTIES
 if(ENCOS_BUILD_TESTS)
     encos_register_plugin_tests(
         SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_base_handle_test.cc
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_pdo_layout_test.cc
         LIBRARIES EthercatBaseHandle
         INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}
     )

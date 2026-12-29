@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # 判断主 CMakeLists.txt 中的项目版本号是否发生变化。
-# 用于 CI 中在测试通过后决定是否继续执行 release/build 步骤。
+# 用于 CI 中在测试通过后决定是否发布。手动触发用 force_publish 跳过版本比较。
 #
 # 输入：
 #   - 环境变量 GITHUB_EVENT_NAME：当前触发事件名称
@@ -63,7 +63,8 @@ def versions_differ(base_ref):
 
 
 if event_name == "workflow_dispatch":
-    print("true")
+    force = (event.get("inputs") or {}).get("force_publish")
+    print("true" if force is True or force == "true" else "false")
     sys.exit(0)
 
 if event_name == "pull_request":

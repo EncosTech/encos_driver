@@ -4,6 +4,7 @@
 #include "device/battery/battery.h"
 
 #include "device/battery/battery_impl.h"
+#include "device/status_timeout.h"
 #include "encos/driver_manager.h"
 #include "protocol/route_ids.h"
 
@@ -69,6 +70,7 @@ bool Battery::Impl::OnMessage(const MotorPackMsg& message) {
             parsed.stopped_emergency = (message.data[1] & 0x02) != 0;
             parsed.charger_fault = (message.data[1] & 0x04) != 0;
             current_status.error = parsed;
+            received_error = true;
             last_error_update = now;
             status_updated = true;
         } else if (message.id == route_ids[3] && message.len >= 1) {
@@ -84,6 +86,7 @@ bool Battery::Impl::OnMessage(const MotorPackMsg& message) {
             status_updated = true;
         }
         if (status_updated) {
+            ExpireStatusLocked(now);
             snapshot = current_status;
             callback = on_status;
         }
@@ -98,21 +101,25 @@ bool Battery::Impl::OnMessage(const MotorPackMsg& message) {
 BatteryStatus Battery::Impl::GetStatusSnapshot() {
     platform::LockGuard<platform::Mutex> lock(status_mutex);
     auto now = std::chrono::steady_clock::now();
-    if (now - last_state_update > state_timeout) {
+    ExpireStatusLocked(now);
+    return current_status;
+}
+
+void Battery::Impl::ExpireStatusLocked(std::chrono::steady_clock::time_point now) {
+    if (detail::StatusExpired(now, last_state_update, state_timeout)) {
         current_status.state.reset();
     }
-    if (now - last_temp_update > state_timeout) {
+    if (detail::StatusExpired(now, last_temp_update, state_timeout)) {
         current_status.temp.reset();
     }
-    if (now - last_active_commands_update > state_timeout) {
+    if (detail::StatusExpired(now, last_active_commands_update, state_timeout)) {
         current_status.active_commands.reset();
     }
-    if (now - last_error_update > state_timeout) {
+    if (!received_error || detail::StatusExpired(now, last_error_update, state_timeout)) {
         BatteryError comm_timeout_error{};
         comm_timeout_error.comm_timeout = true;
         current_status.error = comm_timeout_error;
     }
-    return current_status;
 }
 
 void Battery::Impl::SendPassiveCommands(const BatteryPassiveCommands& commands) {
@@ -151,6 +158,18 @@ BatteryStatus Battery::GetStatus() {
 
 void Battery::OnMessage(const MotorPackMsg& message) {
     (void) impl_->OnMessage(message);
+}
+
+void Battery::SetStatusTimeout(std::chrono::milliseconds timeout) {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
+    detail::ConfigureStatusTimeout(*impl_, timeout);
+}
+
+std::chrono::milliseconds Battery::GetStatusTimeout() const {
+    auto operation =
+        EncosDriverManager::Instance().AcquireDeviceOperation(const_cast<Battery*>(this));
+    platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    return impl_->state_timeout;
 }
 
 void Battery::SetOnStatus(std::function<void(const BatteryStatus&)> callback) {

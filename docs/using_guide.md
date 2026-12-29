@@ -70,6 +70,7 @@ if (!encos::DeleteAdapter(adapter)) {
 
 - **Ethercat** — Linux/Windows SOEM EtherCAT 适配器；Windows 支持网卡友好名称或 SOEM/pcap 设备名。
 - **EthercatIGH** — IGH 主站 EtherCAT 适配器
+- **EthernetUdp** — 使用系统 UDP 连接同类网关，Linux 无需 XDP。切换类型前先销毁同名接口的旧适配器。详见 [EthernetUdp](../plugins/adapter/ethernetUdp/README.md)。
 - **Ethernet** — 通过 IPv4/UDP 连接以太网转 CAN 网关的适配器；Linux 使用 AF_XDP、Windows 使用 Winsock UDP，连接串填网卡名（详见 `plugins/adapter/ethernet/README.md`）
 - **Can** — Linux SocketCAN 适配器
 - **UsbSerial** — Linux/Windows USB 串口适配器，也可在 Emscripten 浏览器中经 Web Serial 使用（建议仅用于临时调试）
@@ -117,7 +118,9 @@ bus->Commit();
 `bus->Commit()` 或 `adapter->Commit()` 返回只表示具体 Adapter 已接收这一批消息，不表示
 物理 CAN/EtherCAT/串口发送完成，也不表示设备已经执行或返回响应。对于 EtherCAT 和
 RelayWs，同一 Bus 的不同同步批次不会被合入同一个底层输出包；不同 Bus 仍可复用可用槽位。
-EtherCAT（SOEM 和 IGH）的即时请求到达后直接填入统一待发送帧队列的空槽，不受 commit 代次限制；commit 用对应 Bus 的剩余槽位填入软同步控制消息，容量不足时追加后续帧。同一 Bus 的不同 commit 仍保持批次边界，晚到的即时请求可以填充前序帧的空槽，但不会挤出已占用槽位，也不会将已排好的控制消息移到后续帧。每次入队后统一检查积压，超过 4 帧时保留最新 PDO 及其所需的前序分片，即时请求和控制消息都可能被裁剪；链路断开时也执行此规则。发送线程每周期取出一帧，即时入队不等于立即上线路，被裁剪的查询仍会等待到响应超时。
+EtherCAT（SOEM 和 IgH）的即时请求到达后直接填入统一待发送帧队列的空槽，不受 commit 代次限制。commit 用对应 Bus 的剩余槽位填入软同步控制消息，容量不足时追加后续帧。同一 Bus 的不同 commit 仍保持批次边界，晚到的即时请求可以填充前序帧的空槽，但不会挤出已占用槽位，也不会将已排好的控制消息移到后续帧。
+
+每次入队后统一检查积压。待发 PDO 超过 4 份时，驱动保留最新一份及其依赖的前一份，并清除失去首片的残片。即时请求、控制消息和已发首片的待发续片都可能被裁剪。发送线程每周期按顺序取出一份 PDO，被裁剪的查询仍会等待到响应超时。混接时若 8CAN 网关需要重新映射，主站会暂停整网发送，清除所有从站的旧 PDO 队列和未完成的分片。
 
 ---
 
@@ -192,6 +195,10 @@ for (const auto& [idx, bus] : buses) {
 ```
 
 `GetBuses()` 返回当前适配器下所有已知总线的快照，方便批量操作。
+8CAN 网关保留物理通道号，关闭的通道不会列出。创建适配器时可在 `extend.buses` 下按通道指定槽数。
+例如 `{"buses":{"0:0":{"slots":6},"0:1":{"slots":0}}}` 将从站 0 的 CAN0 设为 6 槽并关闭 CAN1。
+动态网关的其余通道使用默认 10 槽，即使此前已关闭也会重新启用。每站须保留至少一个启用通道。
+旧版固定网关保留固件槽数。详见[8CAN 动态 PDO 槽位](plugin.md#8can-动态-pdo-槽位)。
 
 ---
 
@@ -212,6 +219,10 @@ motor->SpdControl<0>(1.0f, 2.0f);
 ```
 
 预定义的电机型号包括 `EC_A4310_P2`、`EC_A8112_P1`、`EC_A10020_P1_6_72V` 等，完整列表见 `include/device/motor/motor_model_generated.h`。
+
+选型时请核对减速比、抱闸和电压。例如，EC-A6408-P2-30.25H 对应 `EC_A6408_P2_30_25H`，带抱闸的 30.25HB 对应 `EC_A6408_P2_30_25HB`。这两款的 72V 版本在枚举名末尾加 `_72V`，速度范围为 ±30 rad/s，普通版为 ±18 rad/s。旧配置仍可使用 `32H` 和 `32HB` 对应的枚举。
+
+`EC_A6416_P2_H` 和 `EC_A6416_P2_H_72V` 均按无抱闸型号处理。升级前若依赖这两个型号的 `HasBrake()` 返回值，请核对实际硬件和抱闸控制逻辑。
 
 ### 4.2 通过自定义控制属性创建
 
@@ -284,8 +295,14 @@ for (const auto& [idx, motor] : motors) {
 }
 ```
 
-- **ScanMotors()**：先使用 CAN FD 完成一轮查询，再使用普通 CAN 完成一轮查询；同一 ID
-  对两种协议均有响应时按 CAN FD 电机处理。
+`ScanMotors()` 先使用普通 CAN 查询候选 ID，再对已响应的 ID 发送 CAN FD 查询。同一 ID 对两种协议均有响应时按 CAN FD 电机处理。
+
+| EtherCAT 从站 | 起始 ID | 每批最多查询数 | 满批后等待时间 |
+|---|---:|---:|---|
+| 固定 2CAN、3CAN | 0 | 3 | 1 ms |
+| 8CAN 网关 | 1 | 通道槽数与 3 中的较小值 | PDO 周期与 1 ms 中的较大值 |
+
+混接时按目标从站选择扫描策略。8CAN 的零槽通道无法扫描。
 
 扫描前，库会先清空当前 Bus 的缓冲区并等待短暂观察窗口，用于判断该 Bus 上是否已经存在持续上报的外部设备流量。如果检测到新流量，当前 Bus 会被标记为外部设备总线，`ScanMotors()` 直接返回空结果，不再继续全 ID 电机扫描。后续显式调用 `DetectExternalDevice()` 会重新观察 1 秒，并按最新结果更新该标记。
 
@@ -349,6 +366,35 @@ if (address.value) {
 管理对象随总线销毁，可用 `encos::DeleteDexHand()` 提前释放。
 在单线程 Emscripten C++ 中，应等管理调用返回后再销毁设备或其父对象。
 
+### 4.8 配置设备状态缓存超时
+
+在取得设备实例后调用 `SetStatusTimeout(std::chrono::milliseconds)`。同一实例的所有使用者共享设置，其他设备的超时值独立。以下示例假设应用已根据 IMU 上报周期和链路抖动选择了 20 ms 的有效期。
+
+```cpp
+auto* imu = bus->GetImu(0);
+if (imu) {
+    imu->SetStatusTimeout(std::chrono::milliseconds{20});
+    const auto timeout = imu->GetStatusTimeout();
+    const auto status = imu->GetStatus();
+    if (!status.quaternion || !status.angular_velocity) {
+        // 当前姿态不可用，通知控制器执行故障处理。
+    }
+}
+```
+
+| 设备 | 默认超时 | 状态失效规则 |
+| --- | ---: | --- |
+| `Imu` | 1000 ms | 加速度、角速度、欧拉角、四元数按各自的接收时间独立过期，失效字段为空 |
+| `Battery` | 1000 ms | 状态、温度、主动命令独立过期，错误帧缺失或超时后 `error.comm_timeout` 为真 |
+| `Pms` | 2000 ms | 三组报文缺任一组或任一组超时，`GetStatus()` 返回 `std::nullopt` |
+| `Glove` | 0 ms | 50 个编码器独立计时，过期角度为空，校准等待时间不变 |
+| `Motor` | 0 ms | 时间限制和 `SetMaxStatusLifeCycle()` 各自生效，`GetStatus(0)` 仍检查时间，过期后清除滤波历史 |
+
+- 0 ms 关闭时间限制。负值抛出 `std::invalid_argument`，保留原设置。调整阈值不会刷新接收时间，延长或关闭超时也不会恢复已过期的数据。
+- 依据单调时钟和最近一次成功解码的时间判断。超过阈值即失效，收到相同数值的合法新帧也会刷新对应分组。设置只影响本地状态缓存，电机固件的 CAN 看门狗由 `SetCanTimeout()` 单独配置。
+- `GetStatus()` 和接收回调使用相同的过期规则。完全断流时没有新回调，应用应在控制循环中定期读取并检查状态，主动处理缺失的必需字段。
+- Node.js 提供 `setStatusTimeout(timeoutMs)` 和 `getStatusTimeout()`，WASM 可在电机、电池、IMU 上使用。参数为 0 至 2147483647 的整数毫秒值。
+
 ---
 
 ## 五、Motor 常用操作
@@ -359,8 +405,10 @@ if (address.value) {
 
 | 方法 | 说明 | 阻塞行为 |
 |------|------|----------|
-| `ResetZeroPos(bool wait_for_ack = true)` | 将当前位置设为零点 | `wait_for_ack=true` 时阻塞等待确认，`false`则立即返回设置成功 |
+| `ResetZeroPos(bool wait_for_ack = true)` | 将当前位置设为零点 | `wait_for_ack=true` 时阻塞等待确认，`false` 时不等待写入确认 |
 | `SetPos(double now_pos)` | 将当前位置读数写为指定坐标值（rad） | **阻塞**等待确认，超时返回 `false` |
+
+带子 ID 的电机通过 [F0 40 标零指令](submotor.md#子电机标零) 保存输出轴角度到 Flash，要求物理 ID 为 11 位且固件支持该指令。普通电机沿用广播协议。
 
 限位校准（原先的 `GotoLimit`/`GotoZero`/`Calibrate`）已随新版协议下线，需要找限位或一键回零时请在上层自行实现。
 
@@ -452,7 +500,7 @@ auto fb = motor->PVTControl<1>(10.0f, 1.0f, 0.5f, 1.0f, 5.0f);
 | `CurControl<FeedbackType>(current, feedback)` | 电流控制 |
 | `TorControl<FeedbackType>(torque, feedback)` | 扭矩控制 |
 | `Stop<FeedbackType>(mode, current, feedback)` | 刹车/停止，支持多种制动模式 |
-| `Brake(bool enabled, bool wait_for_ack)` | 机械抱闸控制（仅旧版固件，见下） |
+| `Brake(bool enabled, bool wait_for_ack)` | 机械抱闸控制（按固件版本选择指令） |
 
 `PosControl`、`SpdControl`、`CurControl`、`TorControl` 和 `Stop` 带有 `feedback` 参数（默认等于模板参数 `FeedbackType`）。模板参数为 `0` 时，可以在运行期选择是否请求反馈及反馈类型，但函数仍返回 `void`；模板参数为 `1/2/3` 时，`feedback` 必须与之相同，否则抛出 `std::invalid_argument`。`Brake` 使用独立的 `wait_for_ack` 参数。`PVTControl` 无此参数，无论模板参数为 `0` 还是 `1`，都会请求类型 1 反馈。
 
@@ -466,11 +514,16 @@ motor->PosControl<0>(3.14f, 10.0f, 5.0f, 1);
 auto fb = motor->PosControl<1>(3.14f, 10.0f, 5.0f);
 ```
 
-此外，`Brake(bool enabled)` 用于显式启用或释放刹车抱闸，默认**阻塞**等待确认。新版协议已移除电磁抱闸控制命令，因此**新版固件上 `Brake()` 不发送任何报文并直接返回 `false`**；旧版固件上行为不变。可用 `HasBrake()` 判断硬件是否带抱闸、用 `GetProperties().fw_version != 0` 判断固件版本。
+`Brake(bool enabled, bool wait_for_ack = true)` 控制机械抱闸。驱动根据 `GetProperties().fw_version` 选择指令，使用电机自身 CAN ID 发送 3 字节数据。
 
-`Brake(true)` 表示抱紧，发送 `75 00 00`；`Brake(false)` 表示释放，发送 `75 00 01`。
-按手册 §9.1.4 发送，按 §10.6 接收类型 6 报文；首字节低 5 位为错误码，仅无错误且状态匹配时确认成功。确认包分别为 `C0 00` 和 `C0 01`。不等待确认时，返回成功仅表示发送流程完成，不能确认电机已应用状态。
-`GetParameter<MotorParameter::BrakeStatus>()` 返回协议原始状态：`0` 表示抱紧，`1` 表示释放，公开返回类型仍为 `uint16_t`。
+| 调用 | 旧版（版本为 0） | 新版（版本非 0） | 两版均接受的 2 字节确认包 |
+|---|---|---|---|
+| `Brake(true)` 抱紧 | `75 00 00` | `74 00 00` | `A0 00` 或 `C0 00` |
+| `Brake(false)` 释放 | `75 00 01` | `74 00 01` | `A0 01` 或 `C0 01` |
+
+默认等待状态匹配的确认包，超时返回 `false`。`wait_for_ack = false` 时发送内容不变，返回 `true` 仅表示发送流程完成。固件版本探测无应答时，驱动按旧版发包。
+
+`HasBrake()` 表示型号是否配备抱闸。只有旧版协议支持单独查询 `GetParameter<MotorParameter::BrakeStatus>()`，其返回类型为 `uint16_t`，`0` 表示抱紧，`1` 表示释放。
 
 > **生命周期**：`Motor*` 是管理器拥有的非拥有指针。`DeleteBus()` 会级联删除其设备，`DeleteAdapter()` 会级联删除其 Bus 和设备；删除完成后，相关 `Motor*` 全部失效。必须在父对象删除前结束对这些指针的使用。
 

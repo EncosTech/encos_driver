@@ -51,6 +51,7 @@ export { BatteryWrapper } from './battery.js'
 export { ImuWrapper } from './imu.js'
 export { PmsWrapper } from './pms.js'
 export { DexHandWrapper } from './dex-hand.js'
+export { DeviceWrapper } from './device.js'
 export { GloveWrapper } from './glove.js'
 export { FakeTools } from './fake-tools.js'
 

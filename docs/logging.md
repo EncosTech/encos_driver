@@ -356,7 +356,7 @@ Linux 和 Windows 共用 `Ethercat` 插件的通信循环、状态检查及恢�
 | `Invalid EtherCAT slave count` / `Unknown ... Sync Manager type` / `Zero-length PDO ...` | Error | 从站描述无效或不受支持 | 检查从站固件、PDO/Sync Manager 描述和主站兼容性 |
 | `I/O map ... overflows` / `upper bound ... exceeds ...` | Error | 映射尺寸溢出或超过安全上限 | 减少/修正 PDO 映射；不要简单扩大缓冲区绕过拓扑异常 |
 | `SOEM mapped <n> bytes into a <capacity> byte I/O map` | Error | SOEM 实际映射越过预分配容量 | 停止使用该配置，核对从站 PDO 描述与库支持范围 |
-| `Slave <n> has unsupported PDO sizes: <out> output, <in> input bytes` | Warn | PDO 字节数不匹配受支持的布局 | 核对网关固件和主站映射，三路十槽布局的两个方向都应是 420 字节 |
+| `Slave <n> has unsupported PDO sizes: <out> output, <in> input bytes` | Warn | PDO 字节数不匹配受支持的布局 | 2CAN 收发应同为 84 B（新版）或 86 B（旧版），检查实际位数是否为 672 或 688。三路十槽收发均为 420 B |
 | `Not all slaves reached operational state` + `Slave ... State=... StatusCode=...` | Error | 初始化阶段未全部进入 OP | 根据 EtherCAT AL status code 定位供电、配置、同步或看门狗问题 |
 
 Debug 级别还会输出 I/O map 上界、SAFE_OP 等待、每个从站映射出的 Bus 数和期望 WKC，适合保存完整初始化现场。
@@ -393,7 +393,8 @@ IGH 插件使用 `ecrt_*` API，其日志中的 master、domain、slave config �
 | `Missing slave config` / `ecrt_master_slave_config failed` | 无法取得指定从站配置 | 核对 alias、position、vendor/product code 和实际拓扑 |
 | `ecrt_slave_config_pdos failed` / `ecrt_domain_reg_pdo_entry_list failed` | PDO 配置或注册失败 | 核对固件 PDO 定义、条目顺序/位宽和支持的布局 |
 | `IGH slave ... configured with ... Buses` | Info，映射成功 | 正常；确认 Bus 数符合预期 |
-| `unsupported output bytes` | 从站输出布局不受支持 | 升级/修正从站固件或适配映射，不能把该从站当作正常 Bus 使用 |
+| `unsupported output PDO bytes` | 输出布局不受支持或双向映射校验失败 | 核对 2CAN 收发位数是否同为 672 或同为 688，每个方向的 PDO 应位于单个同步管理器内 |
+| `failed to register ...-byte PDOs` / `PDO outside the process data domain` | 默认映射注册失败或超出 domain | 检查 84 B 或 420 B 从站的首条目位置及输入、输出区域长度 |
 | `IGH slaves responding/AL state/link state changed: old -> new` | master 状态发生变化 | link 变为 DOWN 或响应数减少时检查物理链路；AL state 应最终回到 OP |
 | `IGH domain WC changed` | Debug，domain working counter 状态变化 | 与掉包和从站状态一起分析，不应单独依据一次变化判故障 |
 | `IGH domain WKC recovered` | WKC 恢复 | 通信已恢复，应用仍需确认故障窗口内的命令/反馈 |

@@ -328,8 +328,7 @@ auto Motor::Stop(MotorStopMode mode, float current, int feedback)
 
     int16_t cur = static_cast<int16_t>(current * 100.f);
 
-    // 新版固件下 CTRL_MODE 2 为阻尼制动（Target 为制动电流上限）、3~7 为停止输出（忽略
-    // Target），因此三种停止模式统一映射到 2，并用 current 作为制动电流上限。
+    // 新版固件的三种停止模式统一映射到阻尼制动（CTRL_MODE 2），current 为制动电流上限。
     const uint8_t ctrl_mode = impl_->ranges.fw_version == 0 ? static_cast<uint8_t>(mode) : 2;
 
     MotorPackMsg msg{};
@@ -366,20 +365,11 @@ bool Motor::Brake(bool enabled, bool wait_for_ack) {
     if (!impl_->bus)
         throw std::runtime_error("Bus not initialized");
 
-    if (impl_->ranges.fw_version != 0) {
-        // 新版协议移除了电磁抱闸控制命令，发送不会被响应，直接判定为不支持且不产生报文。
-        if (impl_->logger_) {
-            impl_->logger_->warn(
-                "Motor {} firmware has no mechanical brake control command, ignoring brake({})",
-                impl_->idx.load(std::memory_order_relaxed), enabled ? "engage" : "release");
-        }
-        return false;
-    }
-
     MotorPackMsg msg{};
     msg.id = impl_->idx.load(std::memory_order_relaxed);
     msg.len = 3;
-    msg.data[0] = static_cast<uint8_t>((0x03 << 5) | (0x05 << 2) | 0x01);
+    // 两版抱闸命令都有相同的两字节应答，wait_for_ack 只控制本地等待。
+    msg.data[0] = impl_->ranges.fw_version == 0 ? 0x75 : 0x74;
     msg.data[1] = 0;
     msg.data[2] = static_cast<uint8_t>(enabled ? 0 : 1);
 

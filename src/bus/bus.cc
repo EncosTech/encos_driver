@@ -190,16 +190,10 @@ Pms* Bus::GetPms() {
 
 Device* Bus::GetDevice(const std::string& device_type, const nlohmann::json& config) {
     auto operation = AcquireOperation();
-    const bool was_external = HasExternalDevice();
-    impl_->SetExternalDeviceFlag(true);
-    try {
-        return EncosDriverManager::Instance().CreateDevice(this, device_type, config);
-    } catch (...) {
-        if (!was_external && !EncosDriverManager::Instance().HasRegisteredExternalDevice(this)) {
-            impl_->SetExternalDeviceFlag(false);
-        }
-        throw;
-    }
+    auto& manager = EncosDriverManager::Instance();
+    auto* device = manager.CreateDevice(this, device_type, config);
+    impl_->SetExternalDeviceFlag(manager.HasRegisteredExternalDevice(this));
+    return device;
 }
 
 Motor* Bus::SelectMotor(int motor_idx) {
@@ -256,6 +250,7 @@ std::unordered_map<int, Motor*> Bus::ScanMotorsImpl() {
     if (!operation) {
         return {};
     }
+    const auto scan = impl_->adapter->GetScanOptions(impl_->idx >> 16, impl_->idx & 0xffff);
     platform::LockGuard<platform::Mutex> consumer_lock(impl_->consumer_mutex);
     if (HasExternalDevice() || DetectExternalDeviceLocked()) {
         if (impl_->logger_) {
@@ -266,9 +261,16 @@ std::unordered_map<int, Motor*> Bus::ScanMotorsImpl() {
     }
 
     ClearUnknownMessagesLocked();
-    auto send_discovery_queries = [this](const auto& candidate_ids, bool canfd) {
+    auto send_discovery_queries = [this, scan](const auto& candidate_ids, bool canfd) {
         MotorMessages send_chunk;
-        send_chunk.reserve(3);
+        send_chunk.reserve(scan.batch_size);
+        const auto send_batch = [&]() {
+            if (scan.has_pdo_slots) {
+                impl_->adapter->ValidatePdoBus(impl_->idx >> 16, impl_->idx & 0xffff);
+            }
+            impl_->Send(send_chunk);
+            send_chunk.clear();
+        };
         for (const auto candidate_id : candidate_ids) {
             MotorPackMsg message{};
             message.id = candidate_id;
@@ -277,14 +279,13 @@ std::unordered_map<int, Motor*> Bus::ScanMotorsImpl() {
             message.data[0] = static_cast<std::uint8_t>(0x07 << 5);
             message.data[1] = static_cast<std::uint8_t>(MotorParameter::Position);
             send_chunk.push_back(MotorMessage{impl_->idx, message});
-            if (send_chunk.size() == 3U) {
-                impl_->Send(send_chunk);
-                send_chunk.clear();
-                platform::SleepFor(std::chrono::milliseconds(1));
+            if (send_chunk.size() == scan.batch_size) {
+                send_batch();
+                platform::SleepFor(scan.interval);
             }
         }
         if (!send_chunk.empty()) {
-            impl_->Send(send_chunk);
+            send_batch();
         }
     };
 
@@ -304,7 +305,7 @@ std::unordered_map<int, Motor*> Bus::ScanMotorsImpl() {
 
     std::vector<std::uint16_t> all_candidate_ids;
     all_candidate_ids.reserve(0x7FF);
-    for (std::uint16_t candidate_id = 0; candidate_id < 0x7FF; ++candidate_id) {
+    for (std::uint16_t candidate_id = scan.FirstId(); candidate_id < 0x7FF; ++candidate_id) {
         all_candidate_ids.push_back(candidate_id);
     }
     send_discovery_queries(all_candidate_ids, false);

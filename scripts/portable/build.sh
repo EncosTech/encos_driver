@@ -10,7 +10,7 @@ if [[ $(getconf GNU_LIBC_VERSION) != 'glibc 2.28' ]]; then
     echo 'Portable release builds must use the glibc 2.28 CI image' >&2
     exit 1
 fi
-plugins='can;ethercat;usbSerial;slcan;fake;relayWs;ethercatIGH;ethernet'
+plugins='can;ethercat;usbSerial;slcan;fake;relayWs;ethercatIGH;ethernet;ethernetUdp'
 node_args=(-DENCOS_BUILD_NODE_BINDINGS=OFF)
 if [[ -n ${ENCOS_NODE_INCLUDE_DIR:-} ]]; then
     node_args=(-DENCOS_BUILD_NODE_BINDINGS=ON "-DENCOS_NODE_INCLUDE_DIR=$ENCOS_NODE_INCLUDE_DIR")
@@ -46,7 +46,7 @@ cmake -S "$repo_root/tests/portable" -B "$output/smoke-build" \
     -DCMAKE_INSTALL_PREFIX="$output/verification"
 cmake --build "$output/smoke-build" -j2
 cmake --install "$output/smoke-build"
-LD_LIBRARY_PATH="$prefix/lib" "$output/verification/bin/encos-portable-smoke" "$prefix/lib/encosPlugins" EthercatIGH,Ethernet
+LD_LIBRARY_PATH="$prefix/lib" "$output/verification/bin/encos-portable-smoke" "$prefix/lib/encosPlugins" EthercatIGH,Ethernet,EthernetUdp
 # 验证工具单独传给测试矩阵，不进入 SDK 包。
 cp "$repo_root/scripts/portable/bundle.py" "$output/verification/"
 cp "$repo_root/tests/portable/smoke.cc" "$output/verification/"

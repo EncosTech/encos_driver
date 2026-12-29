@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,12 +20,75 @@
 #include "ethercat_can_timing.h"
 #include "ethercat_cycle_options.h"
 
+namespace encos::ethercat {
+
+/** @brief 同身份网关混接时按各站 SII 核对 SM 起点与 LRW 限制。 */
+void CheckRepeatedGatewaySii(ecx_contextt& context, uint16 slave);
+/** @brief 校验 SOEM 分段所需的收发缓冲区数量以及首条 LRD 的载荷空间。 */
+void ValidateProcessDataGroup(const ec_groupt& group);
+
+/** @brief 记录 SOEM 实际发出的跨周期 CAN FD 首片，仅允许下一节点续发同组尾片。 */
+class TxFragmentWindow {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    /** @brief 在映射建立时保存启用的分片通道范围；周期收发期间不分配内存。 */
+    template <typename Configs, typename UsesFd>
+    void Configure(const Configs& configs, UsesFd uses_fd) {
+        Reset();
+        channels_.clear();
+        for (std::size_t slave = 0; slave < configs.size(); ++slave) {
+            const auto& config = configs[slave];
+            if (!uses_fd(config.format)) {
+                continue;
+            }
+            for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
+                if (const auto count = config.Slots(bus)) {
+                    channels_.push_back(
+                        {slave, config.message_size, config.FirstSlot(bus), count, {}});
+                }
+            }
+        }
+    }
+
+    /** @brief 故障或关闭使上一拍的全部续片资格失效。 */
+    void Reset() {
+        previous_node_.reset();
+    }
+
+    /** @brief 仅剔除已失去首片或超过发送期限的续片，返回剔除的槽数。 */
+    std::size_t Filter(EthercatOutputFrame& frame, TimePoint node, TimePoint now,
+                       Clock::duration period) const;
+    /** @brief 在实际提交 SOEM 后记录下一拍仍可续发的组。 */
+    void Sent(const EthercatOutputFrame& frame, TimePoint node, TimePoint actual);
+
+private:
+    struct Channel {
+        std::size_t slave;
+        std::size_t message_size;
+        std::size_t first_slot;
+        std::size_t count;
+        EthercatCanSlot previous;
+
+        bool HasBuffer(const EthercatOutputFrame& frame) const {
+            return slave < frame.size() && frame[slave].size() == message_size;
+        }
+    };
+
+    std::vector<Channel> channels_;
+    std::optional<TimePoint> previous_node_;
+    TimePoint previous_send_{};
+};
+
+}  // namespace encos::ethercat
+
 class EthercatHandle final : public EthercatBaseHandle {
 public:
     static constexpr auto kDefaultLoopPeriod = encos::ethercat::kDefaultCyclePeriod;
 
     /**
-     * @brief 构造并立即初始化主站
+     * @brief 构造主站并完成 SAFE_OP 配置，暂不启动输出
      * @param ifname 网络接口名
      * @param logger 日志记录器
      * @param extend 已解析的扩展配置信封；给出位时序字段的通道在 SAFE_OP 下发 SDO
@@ -32,9 +96,14 @@ public:
     EthercatHandle(std::string ifname, LoggerPtr logger, AdapterExtend extend = {});
     ~EthercatHandle();
 
+    std::chrono::microseconds CyclePeriod() const {
+        return cycle_period_;
+    }
     void Send(const MotorMessage& message);
     void Send(const MotorMessages& messages);
     void SendSynchronized(const MotorMessages& messages);
+    /** @brief 工作线程完成优先级和内存准备后请求 OP；失败时向启动方抛出异常 */
+    void StartOperational();
     /** @brief 使用构造时配置的通信周期运行 */
     void Loop() {
         Loop(cycle_period_);
@@ -45,7 +114,7 @@ public:
     EthercatHandle(const EthercatHandle&) = delete;
     EthercatHandle& operator=(const EthercatHandle&) = delete;
     void RequestStop();
-    /** @brief 调用方须先停止并等待 Loop 线程退出；降到 SAFEOP 后关闭端口 */
+    /** @brief 请求停止，等待周期线程释放端口后降至 SAFE_OP 并关闭；循环内仅请求停止。 */
     void Stop();
     /** @brief 仅在运行且已确认 OP 与有效过程数据时返回 true */
     bool Ok() const;
@@ -56,7 +125,7 @@ public:
      * @brief 在循环线程上把 extend 中 `buses` 点名的通道重新下发时序
      * @param extend 已解析的增量配置信封
      * @return 全部点名通道都成功时返回 true
-     * @throws std::runtime_error 信封指向不存在的从站或通道，或该实例已不可用
+     * @throws std::runtime_error 通道或实例不可用，或在本适配器的 PDO 线程上同步调用
      *
      * SOEM 非线程安全，因此本函数只把请求交给循环线程执行，不自作 I/O。
      */
@@ -66,6 +135,15 @@ private:
     friend class EthercatHandleTestAccess;
     explicit EthercatHandle(LoggerPtr logger) : EthercatBaseHandle(std::move(logger)) {}
     bool Initialize();
+    bool ConfigureNetwork();
+    void RebuildNetwork();
+    void ReleaseMailboxQueues();
+    void MapProcessData();
+    ethercat::PdoSdo GatewaySdo(uint16 slave);
+    bool UsesLegacySm(uint16 slave);
+    void DiscoverGateways(std::vector<SlaveConfig>& configs);
+    int ExchangeProcessData();
+    bool ValidWkc() const;
     /** @brief 按 extend_ 逐通道下发 CAN 位时序 SDO；未配置时直接成功 */
     bool ApplyChannelTimings();
     /** @brief 写一个 SDO；失败时记录并返回 false */
@@ -102,8 +180,34 @@ private:
     void LeaveOperational();
     void CloseContext();
     bool TransitionToOperational();
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+    /** @brief 仅在循环线程维护，便于在超期时区分准备、SOEM 收发和同步反馈耗时。 */
+    struct CycleTiming {
+        TimePoint node;
+        TimePoint start;
+        TimePoint send;
+        TimePoint received;
+        TimePoint dispatch;
+        TimePoint delivered;
+        TimePoint serviced;
+        bool exchanged = false;
+        bool output_gap = false;
+    };
+    bool CheckOutputGap(TimePoint now);
+    void LogOverrun(std::uint64_t skipped) const;
+    bool GatewayStateConfirmed(int state_result);
     void CheckState();
-    void ExchangeOnce(std::chrono::microseconds period);
+    struct PdoGrid {
+        TimePoint next;
+        Clock::duration period;
+        Clock::duration tolerance;
+        /** @brief 前进到最近可发送的固定节点，累计已错过的节点数。 */
+        bool Due(TimePoint now, std::uint64_t& skipped);
+    };
+    void ExchangeOnce(std::chrono::microseconds period, PdoGrid* grid = nullptr);
+    std::optional<TimePoint> SendScheduled(std::chrono::microseconds period, PdoGrid* grid);
+    void DiscardPreparedOutput();
     void DegradedHandler();
     void LogBadWkc();
 
@@ -115,14 +219,28 @@ private:
 
     std::string ifname_;
     AdapterExtend extend_;
+    ethercat::PdoRequests pdo_requests_;
+    /** @brief 标识、版本、序列号及 8CAN 输入 SM 地址，重连时防止错用其他固件布局。 */
+    std::vector<std::array<uint32, 5>> identities_;
+    bool has_gateways_{false};
+    bool remap_required_{false};
+    CycleTiming timing_{};
+    /** @brief 由启动和循环线程持有，防止 Stop 并发关闭 SOEM 端口。 */
+    std::mutex owner_mutex_;
+    OutputFrame pending_output_;
+    ethercat::TxFragmentWindow tx_fragments_;
+    std::uint64_t skipped_nodes_ = 0;
+    std::uint64_t discarded_tails_ = 0;
+    std::optional<TimePoint> last_output_;
     std::chrono::microseconds cycle_period_{encos::ethercat::kDefaultCyclePeriod};
     ecx_contextt ctx_{};
     std::vector<char> io_map_;
     std::atomic<int> expected_wkc_{0};
+    /** @brief 本次映射在 OP 确认过的网关 WKC，包含可能独立分帧的邮箱贡献。 */
+    int confirmed_wkc_{0};
     std::atomic<int> wkc_{0};
     std::atomic<int> wkc_error_count_{0};
     std::atomic<int> wkc_error_iteration_{0};
-    uint8_t current_group_{0};
     std::atomic<bool> context_closed_{true};
     bool slaves_operational_{false};
     bool operational_requested_{false};
@@ -136,6 +254,13 @@ private:
     std::deque<ReconfigureRequest> pending_reconfigure_;
     /** @brief SOEM 调用边界；生产使用默认实现，测试可替换为确定性链路模拟 */
     struct IoOperations {
+        TimePoint (*now)() = Clock::now;
+        void (*sleep_until)(TimePoint) = nullptr;
+        void (*prepare_output)() = nullptr;
+        decltype(&ecx_config_init) config_init = ecx_config_init;
+        decltype(&ecx_config_map_group) map_group = ecx_config_map_group;
+        decltype(&ecx_configdc) config_dc = ecx_configdc;
+        decltype(&ecx_BRD) broadcast_read = ecx_BRD;
         decltype(&ecx_FPRD) read_register = ecx_FPRD;
         decltype(&ecx_FPWR) write_register = ecx_FPWR;
         decltype(&ecx_close) close = ecx_close;

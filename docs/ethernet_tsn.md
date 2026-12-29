@@ -2,14 +2,14 @@
 
 ## Linux Ethernet 会话
 
-Linux 适配器先在物理网卡上取得独占 XDP 会话。多个网关可由同一适配器管理。电机报文沿用 AF_XDP TX，TAPRIO 窗口约束经过内核出口的背景流量。网口只有一个发送队列时，broker 使用临时的双队列 veth 调度背景流量。
+Linux 的 `Ethernet` 和 `EthernetUdp` 共用网卡级门控和 PIN 对时会话，多个网关和 RX 队列共用一套控制资源。前者通过 AF_XDP 队列 0 发送，后者通过内核 UDP 发送。门控按网关地址和端口分类，单 TX 队列网卡使用临时双队列 veth 调度背景流量。动态模式由具备 CAP_NET_ADMIN 的 `EthernetNetworkHelperExecutable` 管理门表，静态模式在当前进程中执行。
 
 | 传入的配置 | 适配器行为 |
 |---|---|
 | 省略 `extend.tsn.enabled` | 跳过门表操作 |
-| `enabled: true` | 通过 XDP broker 私有控制通道安装门表，核对内核回读，在会话释放时清理 |
+| `enabled: true` | 安装门表并核对内核回读，在会话释放时清理 |
 | `enabled: false` | 首次创建和复用都检查实际门表，占用或冲突时向调用方返回错误 |
-| `sample_every: N`，N 为正整数 | 每 N 条下行 CAN 控制记录采样一次，复用网卡控制套接字查询 PHC，打开本会话的对时 helper |
+| `sample_every: N`，N 为正整数 | 每 N 条下行 CAN 控制记录采样一次，用绑定同一网卡的独立控制套接字查询 PHC，打开本会话的对时 helper |
 
 当前构建只读取适配器级 `extend.tsn`。省略配置时跳过门控和 PIN 采样，进程环境变量 `ENCOS_ETHERNET_TSN` 不再参与解析。
 
@@ -225,7 +225,7 @@ const adapter = runtime.createAdapter({
 
 #### Linux 门控服务
 
-安装包中的 `/usr/lib/emcli/tsn/encos-tsn-gate` 由 C++17 编译。启用门控时，[插件客户端](../plugins/adapter/ethernet/transport/linux/tsn_gate.cc) 通过现有 Unix 套接字提交请求。[后台服务](../plugins/adapter/ethernet/transport/linux/tsn_gate_service.cc) 核对本机调用者的权限，并跟踪持有门表的连接。[内核门表操作](../plugins/adapter/ethernet/transport/linux/tsn_gate_kernel.cc) 将参数换算成各段时长，通过 `tc` 安装、回读和清理。电机数据仍由插件和内核发送。
+安装包中的 `/usr/lib/emcli/tsn/encos-tsn-gate` 由 C++17 编译。启用门控时，[插件客户端](../plugins/adapter/utils/ethernetBase/transport/linux/tsn_gate.cc) 通过现有 Unix 套接字提交请求。[后台服务](../plugins/adapter/ethernet/transport/linux/tsn_gate_service.cc) 核对本机调用者的权限，并跟踪持有门表的连接。[内核门表操作](../plugins/adapter/utils/ethernetBase/transport/linux/tsn_gate_kernel.cc) 将参数换算成各段时长，通过 `tc` 安装、回读和清理。电机数据仍由插件和内核发送。
 
 升级前结束当前门控命令，待门表释放后再安装新版。安装后可运行 `file /usr/lib/emcli/tsn/encos-tsn-gate` 核对本机 ELF。新增 Python 代码位于原有的打包程序及两项发布回归中，只在开发和发布时运行。
 
@@ -237,18 +237,18 @@ const adapter = runtime.createAdapter({
 |---|---|
 | [emcli 参数解析](../../motor_cli/apps/emcli/src/ethernet-tsn.ts)、[stress 命令](../../motor_cli/apps/emcli/src/commands/stress.ts)、[原生执行引擎](../../motor_cli/packages/emcli-native/native/engine/perf.cc) | CLI 校验开关、百分比精度、适配器类型和窗口边界。55% 转为 5500 个基点。命令沿用原有 timing/extend 参数把 tsn 对象交给 Ethernet 工厂，后续每个电机包继续走原数据接口 |
 | [stress 生命周期](../../motor_cli/apps/emcli/src/commands/stress.ts)、[时钟客户端](../../motor_cli/apps/emcli/src/pin-clock.ts) | `--measure-pin-latency` 在常规发现和压测前取得同步服务连接，自动在本次会话申请 PIN 采样。Ctrl+C 结束采样并排空原有反馈，随后释放时钟服务连接，输出本轮摘要。 |
-| [时延统计](../../motor_cli/apps/emcli/src/pin-latency.ts)、[Ethernet 插件](../plugins/adapter/ethernet/ethernet_adapter.cc) | 插件将 固件上报的 PIN 事件和对应 PC 提交前后时间通过进程私有套接字送到 CLI。统计模块核对 GM、时钟域和会话，用整数纳秒在相邻 PHC 校准点间插值。MIN/MAX、计数覆盖整轮。中位数、P95 精确统计最近至多 65,536 个有效样本，JSON 的 `quantileSamples` 给出实际样本数。 |
-| [Linux 时钟服务](../plugins/adapter/ethernet/transport/linux/tsn_clock.cc)、[gPTP 配置](../plugins/adapter/ethernet/transport/linux/gPTP.cfg) | 从接口的 ethtool 能力找到 PHC，启动或核对 `ptp4l`，经 `pmc` 检查 MASTER、链路能力和主时钟身份。使用真实的板端 PIN 报告确认对端 GM，在结束或连接关闭时释放本轮持有的同步设置。 |
+| [时延统计](../../motor_cli/apps/emcli/src/pin-latency.ts)、[Ethernet 插件](../plugins/adapter/utils/ethernetBase/ethernet_base_adapter.cc) | 插件将 固件上报的 PIN 事件和对应 PC 提交前后时间通过进程私有套接字送到 CLI。统计模块核对 GM、时钟域和会话，用整数纳秒在相邻 PHC 校准点间插值。MIN/MAX、计数覆盖整轮。中位数、P95 精确统计最近至多 65,536 个有效样本，JSON 的 `quantileSamples` 给出实际样本数。 |
+| [Linux 时钟服务](../plugins/adapter/utils/ethernetBase/transport/linux/tsn_clock.cc)、[gPTP 配置](../plugins/adapter/ethernet/transport/linux/gPTP.cfg) | 从接口的 ethtool 能力找到 PHC，启动或核对 `ptp4l`，经 `pmc` 检查 MASTER、链路能力和主时钟身份。使用真实的板端 PIN 报告确认对端 GM，在结束或连接关闭时释放本轮持有的同步设置。 |
 | [系统包构建](../../motor_cli/scripts/ci/package.py)、[单文件构建](../../motor_cli/scripts/build-single.mjs)、[socket](../plugins/adapter/ethernet/transport/linux/encos-tsn.socket)、[service](../plugins/adapter/ethernet/transport/linux/encos-tsn.service)、[Polkit 策略](../plugins/adapter/ethernet/transport/linux/cn.encos.emcli.manage-tsn.policy) | 发布端配套打包 Ethernet 插件和服务。安装脚本处理 socket；服务按请求启动，并对变更请求核验本地用户权限。终端用户无需自行运行 root 工具 |
-| [插件工厂](../plugins/adapter/ethernet/plugin_entry.cc)、[配置解析](../plugins/adapter/ethernet/tsn_config.h) | 现有工厂把 extend 交给 Ethernet 适配器。`ReadTsnConfig` 解析两种配置入口并校验窗口、单位和作用范围 |
-| [CAN 位时序](../plugins/adapter/ethernet/ethernet_timing.h)、[适配器复用](../plugins/adapter/ethernet/ethernet_adapter.cc) | `tsn` 作用于整个以太网口。初始化每路 CAN 时，`BuildGatewayChannelTimings` 沿用各通道的波特率和采样点。`stress` 扫描后逐个获取电机时可以重复传入相同的 TSN 设置。改变已启用的采样间隔或门控参数需要重建适配器。 |
-| [适配器构造和收发线程](../plugins/adapter/ethernet/ethernet_adapter.cc) | 发现从站，向本机服务申请并回读门表，逐站建立管理会话，然后配置已有数据通道。PIN 采样使用单独的 info 记录器，按原下行包键打印结果。门表服务连接关闭会使已启用门控的发送线程退出 |
-| [服务入口](../plugins/adapter/ethernet/transport/linux/tsn_gate_service.cc)、[门表操作](../plugins/adapter/ethernet/transport/linux/tsn_gate_kernel.cc)、[客户端](../plugins/adapter/ethernet/transport/linux/tsn_gate.cc) | `ConfigureTsnGate` 建立连接，`RequestTsnGate` 发送配置并核对返回值。后台管理接口的租约，写入并核对实际起作用的 TAPRIO 门表和过滤器。最后一个持有者退出时，服务清理它拥有的配置 |
-| [管理会话](../plugins/adapter/ethernet/ethernet_management.cc)、[管理报文编解码](../plugins/adapter/ethernet/protocol/management_protocol.cc) | `ProbeRelayCapabilities` 按请求号与网关 UUID 读取能力。`SubscribeTsn` 用已有订阅命令申请并校验 ACK。`PinApplied` 检查已获准的租约，再交付报告 |
-| [Linux 数据通道](../plugins/adapter/ethernet/transport/linux/xdp.cc)、[Windows 数据通道](../plugins/adapter/ethernet/transport/windows/transport.cc)、[PIN 报告解码](../plugins/adapter/ethernet/protocol/gateway_payload.cc) | 门控开启时 Linux 用普通 UDP 发送，让 skb 经过 qdisc。接收仍沿用现有通道。Windows 支持报告解码与提交记录。发送侧按从站、下行 session 和 sequence 保存最近 512 个槽位。报告与 CAN 记录分别交付；键错误、重复或被覆盖时不会给出伪配对 |
+| [插件工厂](../plugins/adapter/ethernet/plugin_entry.cc)、[配置解析](../plugins/adapter/utils/ethernetBase/tsn_config.h) | 现有工厂把 extend 交给 Ethernet 适配器。`ReadTsnConfig` 解析两种配置入口并校验窗口、单位和作用范围 |
+| [CAN 位时序](../plugins/adapter/utils/ethernetBase/ethernet_timing.h)、[适配器复用](../plugins/adapter/utils/ethernetBase/ethernet_base_adapter.cc) | `tsn` 作用于整个以太网口。初始化每路 CAN 时，`BuildGatewayChannelTimings` 沿用各通道的波特率和采样点。`stress` 扫描后逐个获取电机时可以重复传入相同的 TSN 设置。改变已启用的采样间隔或门控参数需要重建适配器。 |
+| [适配器构造和收发线程](../plugins/adapter/utils/ethernetBase/ethernet_base_adapter.cc) | 发现从站，向本机服务申请并回读门表，逐站建立管理会话，然后配置已有数据通道。PIN 采样使用单独的 info 记录器，按原下行包键打印结果。门表服务连接关闭会使已启用门控的发送线程退出 |
+| [服务入口](../plugins/adapter/ethernet/transport/linux/tsn_gate_service.cc)、[门表操作](../plugins/adapter/utils/ethernetBase/transport/linux/tsn_gate_kernel.cc)、[客户端](../plugins/adapter/utils/ethernetBase/transport/linux/tsn_gate.cc) | `ConfigureTsnGate` 建立连接，`RequestTsnGate` 发送配置并核对返回值。后台管理接口的租约，写入并核对实际起作用的 TAPRIO 门表和过滤器。最后一个持有者退出时，服务清理它拥有的配置 |
+| [管理会话](../plugins/adapter/utils/ethernetBase/ethernet_management.cc)、[管理报文编解码](../plugins/adapter/utils/ethernetBase/protocol/management_protocol.cc) | `ProbeRelayCapabilities` 按请求号与网关 UUID 读取能力。`SubscribeTsn` 用已有订阅命令申请并校验 ACK。`PinApplied` 检查已获准的租约，再交付报告 |
+| [Linux 数据通道](../plugins/adapter/ethernet/transport/linux/xdp.cc)、[Windows 数据通道](../plugins/adapter/utils/ethernetBase/transport/udp_transport.cc)、[PIN 报告解码](../plugins/adapter/utils/ethernetBase/protocol/gateway_payload.cc) | 门控开启时 Linux 用普通 UDP 发送，让 skb 经过 qdisc。接收仍沿用现有通道。Windows 支持报告解码与提交记录。发送侧按从站、下行 session 和 sequence 保存最近 512 个槽位。报告与 CAN 记录分别交付；键错误、重复或被覆盖时不会给出伪配对 |
 | [网关管理分发](../../Ethercat_8CAN/src/management/gateway_management.c)、[EMM1 布局](../../Ethercat_8CAN/src/protocol/gateway_wire.h)、[订阅状态](../../Ethercat_8CAN/src/protocol/gateway_pin_subscription.h) | 能力位按构建和运行模式发布。管理源 IP、端口及网关 UUID 确定订阅，按数据端点和会话发送；已有所有者时另一个端点无法抢占 |
 | [网关 UDP 收发](../../Ethercat_8CAN/src/app/udp_main.c)、[PIN 硬件戳](../../Ethercat_8CAN/src/platform/network/udp_tsw.c)、[gPTP 映射](../../Ethercat_8CAN/src/platform/network/udp_gptp.c) | `sample_pin` 在检查通道和记录之后、CAN 队列容量判定之前，取本个接收 pbuf 的 PIN 硬件戳。`udp_gptp_identified_time` 尝试映射到当前 GM。`send_pin_report` 校验租约代次、数据端口与会话后发出独立报告。PIN 报告证明已抵达网关，CAN 是否成功发送需要单独的事件 |
-| [固件事件编号与编码](../../Ethercat_8CAN/src/protocol/emr2.h)、[76 字节编码器](../../Ethercat_8CAN/src/protocol/emr2.c)、[插件事件定义](../plugins/adapter/ethernet/protocol/gateway_payload.h) | 两端使用相同事件编号。通用 EMR2 解码维持保留字段和 TLV 长度校验 |
+| [固件事件编号与编码](../../Ethercat_8CAN/src/protocol/emr2.h)、[76 字节编码器](../../Ethercat_8CAN/src/protocol/emr2.c)、[插件事件定义](../plugins/adapter/utils/ethernetBase/protocol/gateway_payload.h) | 两端使用相同事件编号。通用 EMR2 解码维持保留字段和 TLV 长度校验 |
 
 #### EMM1 控制路径：UDP 5001
 

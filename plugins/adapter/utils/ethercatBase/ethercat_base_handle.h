@@ -14,11 +14,13 @@
 #include <memory>
 #include <optional>
 #include <soem/soem.h>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "device/motor/types.h"
+#include "ethercat_pdo_layout.h"
 #include "platform/log.h"
 #include "platform/sync.h"
 #include "utils/tracy.h"
@@ -35,7 +37,7 @@ struct EthercatCanSlot {
     uint8_t data[8];
 };
 
-static_assert(sizeof(EthercatCanSlot) == 14, "EtherCAT slot size changed");
+static_assert(sizeof(EthercatCanSlot) == ethercat::kPdoSlotBytes, "EtherCAT slot size changed");
 static_assert(offsetof(EthercatCanSlot, id) == 0, "EtherCAT id offset changed");
 static_assert(offsetof(EthercatCanSlot, frame_flags) == 4, "EtherCAT flags offset changed");
 static_assert(offsetof(EthercatCanSlot, len) == 5, "EtherCAT length offset changed");
@@ -50,6 +52,11 @@ typedef struct {
     EthercatCanSlot motor[6]; /**< 电机数据包 */
 } EthercatClassicCanMsg2;
 
+/** @brief 新版 2 路普通 CAN，每路 3 槽，首槽从 PDO 起始字节开始 */
+struct EthercatClassicCanMsg2V2 {
+    EthercatCanSlot motor[6];
+};
+
 /**
  * @brief 8 路普通 CAN 总线 EtherCAT 消息结构（每路 3 个槽位）
  */
@@ -59,20 +66,6 @@ typedef struct {
     EthercatCanSlot motor[24]; /**< 电机数据包 */
     uint8_t reserved[2];       /**< 保留字段 */
 } EthercatClassicCanMsg8;
-
-/**
- * @brief 8 路 CAN FD 总线 EtherCAT 网关消息结构（每路 8 个槽位）
- */
-typedef struct {
-    EthercatCanSlot motor[64]; /**< 电机数据包 */
-} EthercatCanFdMsg8;
-
-/**
- * @brief 8 路 CAN FD 总线 EtherCAT 网关消息结构（每路 10 个槽位）
- */
-typedef struct {
-    EthercatCanSlot motor[80]; /**< 电机数据包 */
-} EthercatCanFdMsg8x10;
 
 /**
  * @brief 3 路 CAN FD 总线 EtherCAT 网关消息结构（每路 8 个槽位）
@@ -96,23 +89,23 @@ typedef struct {
 #pragma pack(pop)
 
 static_assert(sizeof(EthercatClassicCanMsg2) == 86, "EthercatClassicCanMsg2 size changed");
+static_assert(sizeof(EthercatClassicCanMsg2V2) == 84, "EthercatClassicCanMsg2V2 size changed");
+static_assert(offsetof(EthercatClassicCanMsg2V2, motor) == 0, "Unexpected 2CAN V2 header");
 static_assert(sizeof(EthercatClassicCanMsg8) == 340, "EthercatClassicCanMsg8 size changed");
-static_assert(sizeof(EthercatCanFdMsg8) == 896, "EthercatCanFdMsg8 must match 896-byte PDO size");
-static_assert(sizeof(EthercatCanFdMsg8x10) == 1120,
-              "EthercatCanFdMsg8x10 must match 1120-byte PDO size");
 static_assert(sizeof(EthercatCanFdMsg3) == 336, "EthercatCanFdMsg3 must match 336-byte PDO size");
 static_assert(sizeof(EthercatCanFdMsg3x10) == 420,
               "EthercatCanFdMsg3x10 must match 420-byte PDO size");
 static_assert(sizeof(EthercatGloveSlots) == 700, "EthercatGloveSlots must match 700-byte PDO size");
 
-inline constexpr std::size_t kEthercatMaxMessageSize = sizeof(EthercatCanFdMsg8x10);
+inline constexpr std::size_t kEthercatMaxMessageSize =
+    ethercat::kPdoChannels * ethercat::kPdoMaxSlots * sizeof(EthercatCanSlot);
 inline constexpr std::size_t kEthercatMaxIoMapSize = 1U << 20;
 
 /**
  * @brief 校验 SOEM 从站 PDO/同步管理器描述的 I/O 映射上界
  * @param context SOEM 上下文
  * @param logger 日志记录器
- * @return 描述可确定且保守上界不超过限制时返回 true
+ * @return 映射所需的保守字节上界，描述非法或超过限制时返回空值
  */
 std::optional<std::size_t> ComputeEthercatIoMapUpperBound(const ecx_contextt& context,
                                                           LoggerPtr logger);
@@ -148,6 +141,9 @@ struct EthercatOutputBuffer {
     }
 
     void reset(std::size_t size) {
+        if (size > storage.size()) {
+            throw std::length_error("EtherCAT output exceeds PDO buffer capacity");
+        }
         active = size != 0;
         payload_size = active ? size : 0;
         if (active) {
@@ -192,6 +188,15 @@ public:
      */
     std::vector<int> GetBusSizes() const;
 
+    /** @brief 返回可用总线的编码索引，低 16 位保留物理 CAN 通道号。 */
+    std::vector<int> GetBusIndices() const;
+
+    /** @brief 检查从站及物理通道是否存在且已启用，编号从 0 起。 */
+    bool HasBus(int slave, int bus) const;
+
+    /** @brief 8CAN 单通道扫描上限，禁用通道返回 0，其他从站沿用普通扫描策略。 */
+    std::optional<std::size_t> GatewayScanLimit(int slave, int bus) const;
+
 protected:
     /** @brief 降级期间抑制发送队列高水位日志，仍保留队列裁剪。 */
     void SetSendQueueWarningsSuppressed(bool suppressed);
@@ -201,9 +206,9 @@ protected:
     enum class SlaveFormat {
         None,             /**< 未识别 */
         ClassicCan2Bus,   /**< 2 路普通 CAN，每路 3 槽位 */
+        ClassicCan2BusV2, /**< 2 路普通 CAN，无头，每路 3 槽位 */
         ClassicCan8Bus,   /**< 8 路普通 CAN，每路 3 槽位 */
-        CanFd8Bus,        /**< 8 路 CAN FD，每路 8 槽位 */
-        CanFd8Bus10Slots, /**< 8 路 CAN FD，每路 10 槽位 */
+        Gateway8Can,      /**< 经 SDO 确认的 8CAN 分块或逐通道映射 */
         CanFd3Bus,        /**< 3 路 CAN FD，每路 8 槽位 */
         CanFd3Bus10Slots, /**< 3 路 CAN FD，每路 10 槽位，支持分片 */
         Glove             /**< 手套从站 PDO：50 个编码器槽位 + 1 个命令槽位 */
@@ -214,19 +219,54 @@ protected:
      */
     struct SlaveConfig {
         SlaveFormat format{SlaveFormat::None}; /**< 数据格式 */
-        std::size_t bus_count{0};              /**< 总线数量 */
-        std::size_t motors_per_bus{0};         /**< 每条总线每周期槽位数量 */
+        std::size_t bus_count{0};              /**< 物理通道数量，包含已关闭的通道 */
+        std::size_t motors_per_bus{0};         /**< 固定布局每条总线每周期槽位数量 */
         std::size_t message_size{0};           /**< 报文大小 */
+        std::optional<ethercat::PdoLayout> layout{}; /**< 网关实际生效的映射 */
+
+        std::size_t Slots(std::size_t bus) const {
+            if (bus >= bus_count) {
+                return 0;
+            }
+            return layout ? layout->slots[bus] : motors_per_bus;
+        }
+
+        /** @brief CAN FD 通道首槽在 PDO 中的下标，调用前须验证该通道已启用。 */
+        std::size_t FirstSlot(std::size_t bus) const {
+            return layout ? layout->offsets[bus] / sizeof(EthercatCanSlot) : bus * motors_per_bus;
+        }
+
+        bool LegacyShortSlots() const {
+            if (format == SlaveFormat::Gateway8Can) {
+                return layout && layout->uses_blocks && Slots(0) == 8;
+            }
+            return format != SlaveFormat::CanFd3Bus10Slots;
+        }
     };
 
+    /** @brief 根据双向校验后的 SDO 映射创建 8CAN 网关配置。 */
+    static SlaveConfig GatewayConfig(const ethercat::PdoLayout& layout);
+
+    /** @brief 由周期线程在重连后发布布局并清空原有收发状态。 */
+    void ReplaceSlaveConfigs(std::vector<SlaveConfig> configs);
+
+    /** @brief 由周期线程在通信中断时清空排队消息、同步代次和未完成分片。 */
+    void ResetTraffic();
+
+    /** @brief 在检查链路可用性前获取通信代次，防止重连后迟到的命令入队。 */
+    std::uint64_t TrafficGeneration() const {
+        return traffic_generation_.load();
+    }
+
     /**
-     * @brief 按 PDO 字节数识别受支持的从站格式
+     * @brief 按 PDO 字节数识别其他固定格式，8CAN 网关必须通过身份和 SDO 映射确认
      * @param output_pdo_size 输出 PDO 字节数
-     * @param input_pdo_size 输入 PDO 字节数，420 字节分片格式要求输入输出长度相同
+     * @param input_pdo_size 输入 PDO 字节数，2CAN 和 420 字节布局要求双向长度一致。仅旧版 2CAN
+     * 允许省略输入长度。
      * @return 精确匹配时返回对应配置，否则返回零 Bus 的未识别配置
      */
-    static SlaveConfig ClassifyOutputPdoSize(std::size_t output_pdo_size,
-                                             std::size_t input_pdo_size = 0);
+    static SlaveConfig ClassifyOutputPdoSize(
+        std::size_t output_pdo_size, std::optional<std::size_t> input_pdo_size = std::nullopt);
 
     /**
      * @brief 判断从站配置是否对应受支持的 PDO 格式
@@ -243,20 +283,23 @@ protected:
     /**
      * @brief 将即时业务消息直接填入待发送帧空槽，并统一裁剪过载队列
      * @param message 业务消息
+     * @param generation 检查链路前记录的通信代次
      */
-    void QueueMessage(const MotorMessage& message);
+    void QueueMessage(const MotorMessage& message, std::uint64_t generation);
 
     /**
      * @brief 将即时业务消息批量填入待发送帧空槽，并统一裁剪过载队列
      * @param messages 业务消息列表
+     * @param generation 检查链路前记录的通信代次
      */
-    void QueueMessages(const MotorMessages& messages);
+    void QueueMessages(const MotorMessages& messages, std::uint64_t generation);
 
     /**
      * @brief 将软同步批次填入前序普通消息的剩余槽位，并封闭该批次涉及的总线边界
      * @param messages 完整业务消息批次
+     * @param generation 检查链路前记录的通信代次
      */
-    void QueueSynchronizedMessages(const MotorMessages& messages);
+    void QueueSynchronizedMessages(const MotorMessages& messages, std::uint64_t generation);
 
     /**
      * @brief 将业务电机消息打包为新的 EtherCAT 输出帧序列
@@ -311,7 +354,8 @@ private:
         MotorPackMsg message{};
         InputClock::time_point deadline{};
         unsigned received{0};
-        bool from_previous_pdo{false};
+        unsigned previous_received{0};
+        std::size_t remaining_pdos{0};
     };
 
     void DecodeFragmentedInputs(const uint8_t* input, std::size_t slave,
@@ -327,21 +371,22 @@ private:
 
     /**
      * @brief 按总线填充已有帧空槽，不覆盖已占用槽位；容量不足时追加新帧
-     * @param bus_generations 软同步批次的总线代次；nullptr 表示即时请求，不受代次限制且不设置边界
+     * @param synchronized_buses 收集实际打包的软同步总线；nullptr 表示即时请求，不受代次限制
      */
-    void PackMessagesIntoQueue(
-        const MotorMessages& messages, std::size_t slave_count, std::deque<QueuedFrame>& send_queue,
-        const std::unordered_map<int, std::size_t>* bus_generations = nullptr) const;
+    void PackMessagesIntoQueue(const MotorMessages& messages, std::size_t slave_count,
+                               std::deque<QueuedFrame>& send_queue,
+                               std::unordered_set<int>* synchronized_buses = nullptr) const;
 
-    /** @brief 收集在当前从站拓扑中可参与打包的总线编码 */
-    std::unordered_set<int> CollectPackableBuses(const MotorMessages& messages,
-                                                 std::size_t slave_count) const;
+    /**
+     * @brief 裁剪时保留最新帧及其依赖的前一帧，清理失去首片的续片。
+     * @return 丢弃的待发送帧数，供释放发送锁后记录告警。
+     */
+    std::size_t TrimSendQueueLocked();
 
-    /** @brief 统一队列超过高水位时保留最后一帧及其所需的前序分片 */
-    void TrimSendQueueLocked();
+    void ResetTrafficLocked();
 
     /** @brief 到达时打包并裁剪；软同步批次完成后递增其涉及总线的代次 */
-    void PackBatchIntoSegmentsLocked(const MotorMessages& messages, bool synchronized);
+    void QueueBatch(const MotorMessages& messages, std::uint64_t generation, bool synchronized);
 
     /** @brief 回调读写互斥锁 */
     mutable ENCOS_TRACY_LOCKABLE(platform::Mutex, callback_mutex_, "EtherCAT::callback_mutex");
@@ -353,5 +398,6 @@ private:
     std::deque<QueuedFrame> send_frames_;
     /** @brief 每条总线当前的控制消息打包代次 */
     std::unordered_map<int, std::size_t> bus_generations_;
+    std::atomic<std::uint64_t> traffic_generation_{0};
     std::atomic<bool> send_queue_warnings_suppressed_{false};
 };

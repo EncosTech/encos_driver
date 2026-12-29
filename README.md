@@ -2,6 +2,8 @@
 
 EncosDriver 是用于控制 Encos 电机和其他设备的 C++17 库。通过插件支持 EtherCAT、CAN、以太网网关、USB 串口和 WebSocket 中继。
 
+以太网网关可选 [Ethernet](plugins/adapter/ethernet/README.md) 或 [EthernetUdp](plugins/adapter/ethernetUdp/README.md)。Linux 上前者使用 AF_XDP，支持多条 RX 队列，后者使用系统 UDP，适用于缺少 XDP 的主机。Windows 上两者共用 Winsock。
+
 ## 安装
 
 ### 预编译包

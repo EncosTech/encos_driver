@@ -182,13 +182,18 @@ bool EncosDriverManager::HasRegisteredExternalDevice(Bus* bus) const {
         impl_->deleting.count(parent->second.adapter) != 0) {
         return false;
     }
-    return std::any_of(
-        impl_->devices.begin(), impl_->devices.end(), [this, bus](const auto& entry) {
-            return entry.first.bus == bus &&
-                   entry.first.kind != driver_manager_internal::DeviceKind::Motor &&
-                   entry.first.kind != driver_manager_internal::DeviceKind::DexHand &&
-                   impl_->deleting.count(entry.second) == 0;
-        });
+    return std::any_of(impl_->devices.begin(), impl_->devices.end(),
+                       [this, bus](const auto& entry) {
+                           if (entry.first.bus != bus ||
+                               entry.first.kind == driver_manager_internal::DeviceKind::Motor ||
+                               entry.first.kind == driver_manager_internal::DeviceKind::DexHand ||
+                               impl_->deleting.count(entry.second) != 0) {
+                               return false;
+                           }
+                           const auto registration = impl_->registrations.find(entry.second);
+                           return registration == impl_->registrations.end() ||
+                                  !registration->second.allows_motor_scan;
+                       });
 }
 
 bool EncosDriverManager::IsBusRegistered(BaseAdapter* adapter, int raw_bus_idx) const {

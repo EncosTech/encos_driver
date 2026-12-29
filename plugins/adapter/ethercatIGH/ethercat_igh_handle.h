@@ -15,6 +15,7 @@
 #include "ethercat_base_handle.h"
 #include "ethercat_can_timing.h"
 #include "ethercat_cycle_options.h"
+#include "ethercat_igh_pdo.h"
 
 /**
  * @brief IGH 主站版 EtherCAT handle（直连模式）。
@@ -57,6 +58,14 @@ public:
 
     void Stop();
 
+    bool Ok() const {
+        return running_.load() && in_operational_.load();
+    }
+
+    std::chrono::microseconds CyclePeriod() const {
+        return cycle_period_;
+    }
+
     /**
      * @brief 在周期线程退出后释放 IGH 主站资源。
      *
@@ -75,6 +84,9 @@ public:
     bool ApplyCanTimingUpdates(const AdapterExtend& extend);
 
 private:
+    friend class EthercatIGHHandleTestAccess;
+    explicit EthercatIGHHandle(LoggerPtr logger) : EthercatBaseHandle(std::move(logger)) {}
+
     /**
      * @brief 单个“电机槽位”在 process data 中的字节偏移。
      */
@@ -97,15 +109,38 @@ private:
         unsigned int in_can_ide{0};
         std::vector<MotorOffsets> in_motor{};
 
-        uint8_t fragmented_output_sync{0};
-        uint8_t fragmented_input_sync{0};
-        unsigned int fragmented_output{0};
-        unsigned int fragmented_input{0};
+        uint8_t mapped_output_sync{0};
+        uint8_t mapped_input_sync{0};
+        unsigned int mapped_output{0};
+        unsigned int mapped_input{0};
     };
 
+    struct GatewayCheck {
+        ec_sdo_request_t* request;
+        std::size_t slave;
+        ethercat::igh::ExpectedSdo expected;
+    };
+
+    /** @brief 按已注册的连续字节区读写整个 PDO，其他固定格式逐项访问。 */
+    static bool UsesMappedRegion(const SlaveConfig& config) {
+        return config.layout.has_value() || config.format == SlaveFormat::ClassicCan2BusV2 ||
+               config.format == SlaveFormat::CanFd3Bus10Slots;
+    }
+
     bool Initialize();
-    bool ConfigureDomainEntries();
-    void ConfigureSlaveConfigs();
+    /** @brief 在 PRE-OP 校验生效的分配和条目，选择本次应注册的布局。 */
+    SlaveConfig ReadGatewayConfig(std::uint16_t slave, ec_slave_info_t info,
+                                  ethercat::PdoConfiguration& plan);
+    ethercat::PdoSdo GatewaySdo(std::uint16_t slave);
+    /** @brief 注册一个 SM 和对应的连续域，记录 OP 后需要复核的对象。 */
+    void RegisterGatewaySync(std::uint16_t slave, ec_direction_t direction, bool changing_layout);
+    /** @brief 主站重放 PDO 配置时持续交换全零数据，待 OP、WKC 及映射均验证后才允许业务。 */
+    bool WaitForGateway();
+    bool GatewaysOperational() const;
+    bool RecoverGateway();
+    void CloseMaster();
+    bool ConfigureDomainEntries(const ethercat::PdoConfiguration& plan);
+    void ConfigureSlaveConfigs(ethercat::PdoConfiguration& plan);
     /** @brief 下发一个 SDO；被从站拒绝时记录 abort code 并返回 false */
     bool DownloadSdo(std::size_t slave, std::uint16_t index, std::uint8_t subindex,
                      std::uint32_t value, std::size_t size);
@@ -144,6 +179,9 @@ private:
     std::string interface_name_;
     // 已解析的扩展配置信封（CAN 位时序）。
     AdapterExtend extend_;
+    ethercat::PdoRequests pdo_requests_;
+    std::vector<GatewayCheck> gateway_checks_;
+    bool has_gateway_{false};
     std::chrono::microseconds cycle_period_{encos::ethercat::kDefaultCyclePeriod};
     // IGH master index（ecrt_request_master 入参）。
     unsigned int master_index_{0};

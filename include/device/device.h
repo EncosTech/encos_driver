@@ -83,6 +83,9 @@ protected:
 
 private:
     friend class EncosDriverManager;
+    friend ENCOS_API nlohmann::json InvokeDeviceControl(Device* device,
+                                                        const std::string& operation,
+                                                        const nlohmann::json& args);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

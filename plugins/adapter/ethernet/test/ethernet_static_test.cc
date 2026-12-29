@@ -10,8 +10,8 @@
 
 #include "encos/encos_driver.h"
 #include "ethernet/transport/linux/xdp_session.h"
-#include "ethernet/transport/transport.h"
 #include "ethernet_xdp_embedded.generated.h"
+#include "utils/ethernetBase/transport/transport.h"
 
 namespace encos::ethernet {
 TEST(EthernetStatic, RegistersFactoryWithoutPluginDirectory) {
@@ -52,6 +52,9 @@ TEST(EthernetStatic, EmbeddedFilterContainsProgramAndMaps) {
     auto* sockets = bpf_object__find_map_by_name(object, "sockets");
     ASSERT_NE(sockets, nullptr);
     EXPECT_EQ(bpf_map__type(sockets), BPF_MAP_TYPE_XSKMAP);
-    EXPECT_NE(bpf_object__find_map_by_name(object, "filters"), nullptr);
+    EXPECT_EQ(bpf_map__max_entries(sockets), ENCOS_XDP_MAX_QUEUES);
+    auto* filters = bpf_object__find_map_by_name(object, "filters");
+    ASSERT_NE(filters, nullptr);
+    EXPECT_EQ(bpf_map__value_size(filters), sizeof(encos_xdp_filter));
 }
 }  // namespace encos::ethernet

@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "device/pms/pms_impl.h"
+#include "device/status_timeout.h"
 #include "encos/driver_manager.h"
 
 namespace encos {
@@ -71,6 +72,7 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
             current_status.battery_current = new_base_state->battery_current;
             current_status.v5_current = new_base_state->v5_current;
             last_base_state_update = now;
+            valid_frames |= kBaseStateUpdated;
             updated_since_callback |= kBaseStateUpdated;
         }
         if (new_v48_current_1_to_4.has_value()) {
@@ -78,6 +80,7 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
                 current_status.v48_currents[channel] = (*new_v48_current_1_to_4)[channel];
             }
             last_v48_current_1_to_4_update = now;
+            valid_frames |= kV48Current1To4Updated;
             updated_since_callback |= kV48Current1To4Updated;
         }
         if (new_v48_and_v19_currents.has_value()) {
@@ -86,9 +89,11 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
                 current_status.v19_currents[channel] = (*new_v48_and_v19_currents)[channel + 2];
             }
             last_v48_and_v19_currents_update = now;
+            valid_frames |= kV48AndV19CurrentUpdated;
             updated_since_callback |= kV48AndV19CurrentUpdated;
         }
-        if (updated_since_callback == kAllStateFramesUpdated && IsStatusValid(now)) {
+        ExpireStatusLocked(now);
+        if (updated_since_callback == kAllStateFramesUpdated) {
             snapshot = current_status;
             callback = on_status;
             updated_since_callback = 0;
@@ -101,16 +106,24 @@ bool Pms::Impl::OnMessage(const MotorPackMsg& message) {
     return callback != nullptr;
 }
 
-bool Pms::Impl::IsStatusValid(std::chrono::steady_clock::time_point now) const {
-    return now - last_base_state_update <= state_timeout &&
-           now - last_v48_current_1_to_4_update <= state_timeout &&
-           now - last_v48_and_v19_currents_update <= state_timeout;
+void Pms::Impl::ExpireStatusLocked(std::chrono::steady_clock::time_point now) {
+    if (detail::StatusExpired(now, last_base_state_update, state_timeout)) {
+        valid_frames &= ~kBaseStateUpdated;
+    }
+    if (detail::StatusExpired(now, last_v48_current_1_to_4_update, state_timeout)) {
+        valid_frames &= ~kV48Current1To4Updated;
+    }
+    if (detail::StatusExpired(now, last_v48_and_v19_currents_update, state_timeout)) {
+        valid_frames &= ~kV48AndV19CurrentUpdated;
+    }
+    updated_since_callback &= valid_frames;
 }
 
 std::optional<PmsStatus> Pms::Impl::GetStatusSnapshot() {
     platform::LockGuard<platform::Mutex> lock(status_mutex);
     const auto now = std::chrono::steady_clock::now();
-    if (!IsStatusValid(now)) {
+    ExpireStatusLocked(now);
+    if (valid_frames != kAllStateFramesUpdated) {
         return std::nullopt;
     }
     return current_status;
@@ -150,6 +163,17 @@ std::optional<PmsStatus> Pms::GetStatus() {
 
 void Pms::OnMessage(const MotorPackMsg& message) {
     (void) impl_->OnMessage(message);
+}
+
+void Pms::SetStatusTimeout(std::chrono::milliseconds timeout) {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
+    detail::ConfigureStatusTimeout(*impl_, timeout);
+}
+
+std::chrono::milliseconds Pms::GetStatusTimeout() const {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(const_cast<Pms*>(this));
+    platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    return impl_->state_timeout;
 }
 
 void Pms::SetOnStatus(std::function<void(const PmsStatus&)> callback) {

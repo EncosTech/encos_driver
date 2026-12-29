@@ -106,7 +106,8 @@ Device* EncosDriverManager::CreateDevice(Bus* bus, const std::string& device_typ
     const void* config_token = InternConfig(canonical_config);
     auto can_ids = ComputeDeviceRouteIds(descriptor, canonical_config);
     const bool claims_bus = ResolveClaimsBus(descriptor, device_type, can_ids);
-    auto writer = impl_->MakeWriter(bus);
+    const bool immediate = (descriptor->capabilities & kDeviceCapabilityImmediateSend) != 0u;
+    auto writer = impl_->MakeWriter(bus, immediate);
     LoggerPtr logger = bus->impl_->logger_;
 
     DeviceRecipe recipe;
@@ -116,6 +117,8 @@ Device* EncosDriverManager::CreateDevice(Bus* bus, const std::string& device_typ
     recipe.type_token = type_token;
     recipe.config_token = config_token;
     recipe.claims_bus = claims_bus;
+    recipe.allows_motor_scan =
+        !claims_bus && (descriptor->capabilities & kDeviceCapabilityAllowMotorScan) != 0u;
     recipe.construct = [descriptor, bus, device_type, canonical_config, logger, writer]() -> void* {
         DeviceCreateContext context;
         context.bus = bus;

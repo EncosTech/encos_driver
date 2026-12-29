@@ -42,7 +42,7 @@ Invoke-Checked cmake @('-S', $source, '-B', $build, '-G', 'Ninja',
     '-DENCOS_STATIC_MODE=OFF', '-DENCOS_ENABLE_INSTALL=ON', '-DENCOS_BUILD_TESTS=OFF',
     '-DENCOS_BUILD_NODE_BINDINGS=ON', "-DENCOS_NODE_INCLUDE_DIR=$NodeIncludeDirectory",
     "-DENCOS_NODE_IMPORT_LIBRARY=$importDirectory/libnode.dll.a",
-    '-DENCOS_PLUGINS_LIST=ethercat;ethernet;usbSerial;slcan;fake;gsUsb',
+    '-DENCOS_PLUGINS_LIST=ethercat;ethernet;ethernetUdp;usbSerial;slcan;fake;gsUsb',
     "-DCMAKE_INSTALL_PREFIX=$prefix")
 Invoke-Checked cmake @('--build', $build, '--parallel', '4')
 if (Test-Path $prefix) { Remove-Item $prefix -Recurse -Force }

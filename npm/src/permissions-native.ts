@@ -17,6 +17,7 @@ const helpers = [
   ["EthercatFdBrokerExecutable", ["cap_net_raw", "cap_net_admin"]],
   ["EthernetXdpBrokerExecutable", ["cap_net_raw", "cap_net_admin", "cap_bpf"]],
   ["EthernetPinClockExecutable", ["cap_net_raw", "cap_net_admin"]],
+  ["EthernetNetworkHelperExecutable", ["cap_net_admin"]],
   ["ThreadPriorityHelper", ["cap_sys_nice"]],
 ] as const;
 

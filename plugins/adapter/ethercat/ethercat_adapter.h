@@ -7,7 +7,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <vector>
 
 #include "adapter/adapter_extend.h"
 #include "adapter/adapter_plugin.h"
@@ -81,7 +80,6 @@ private:
     std::shared_ptr<EthercatHandle> ec_master_; /**< EtherCAT 主站句柄 */
     std::thread loop_thread_;                   /**< 通信循环线程 */
     std::atomic<bool> running_{false};          /**< 运行标志 */
-    std::vector<int> bus_sizes_;                /**< 各从站的总线大小 */
 };
 
 /**

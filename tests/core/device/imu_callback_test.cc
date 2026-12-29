@@ -26,6 +26,38 @@ MotorMessage MakeImuAcceleration(uint16_t index, uint8_t x_low = 0x00) {
     return message;
 }
 
+TEST_F(MotorTestFixture, ImuStatusTimeoutIsPerDeviceAndFiltersCallbackSnapshots) {
+    using namespace std::chrono_literals;
+    auto* imu = bus->GetImu(0);
+    auto* other = bus->GetImu(1);
+    ASSERT_NE(imu, nullptr);
+    ASSERT_NE(other, nullptr);
+    EXPECT_EQ(imu->GetStatusTimeout(), 1s);
+    imu->SetStatusTimeout(20ms);
+    EXPECT_THROW(imu->SetStatusTimeout(-1ms), std::invalid_argument);
+    EXPECT_EQ(imu->GetStatusTimeout(), 20ms);
+    EXPECT_EQ(other->GetStatusTimeout(), 1s);
+    adapter->InjectMessage(MakeImuAcceleration(0));
+    DeviceStatusTestAccess::AgeImuAcceleration(imu, 30ms);
+    ImuStatus snapshot{};
+    imu->SetOnStatus([&](const ImuStatus& status) {
+        snapshot = status;
+        EXPECT_EQ(imu->GetStatusTimeout(), 20ms);
+    });
+    MotorMessage angular{};
+    angular.data.id = 0x0CF02A59u;
+    angular.data.frame_flags = kCanFrameFlagEff;
+    angular.data.len = 8;
+    adapter->InjectMessage(angular);
+    EXPECT_TRUE(snapshot.angular_velocity);
+    EXPECT_FALSE(snapshot.acceleration);
+    imu->SetOnStatus(nullptr);
+    imu->SetStatusTimeout(1s);
+    EXPECT_FALSE(imu->GetStatus().acceleration);
+    adapter->InjectMessage(MakeImuAcceleration(0));
+    EXPECT_TRUE(imu->GetStatus().acceleration);
+}
+
 TEST_F(MotorTestFixture, ImuCallbackRunsOnReceiveThreadWithoutPolling) {
     auto* imu = bus->GetImu(0);
     ASSERT_NE(imu, nullptr);

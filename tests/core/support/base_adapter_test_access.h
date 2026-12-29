@@ -13,6 +13,10 @@ namespace encos {
 
 class BaseAdapterTestAccess {
 public:
+    static auto GetScanOptions(const BaseAdapter& adapter, int slave, int bus) {
+        return adapter.GetScanOptions(slave, bus);
+    }
+
     static void EnablePinSamples(BaseAdapter* adapter) {
         adapter->EnablePinSampleCallbacks();
     }

@@ -12,6 +12,16 @@ export async function checkNativeTypes(runtime: Runtime): Promise<void> {
   const logger = runtime.createLogger('types', LogLevel.Off)
   logger.info('{}', 42)
   const adapter = runtime.createAdapter({ type: 'Fake', extend: {} })
+  const extend = {
+    buses: {
+      '0:0': { slots: 6, bitrate: 1000000, dbitrate: 5000000 },
+      '0:1': { slots: 0 },
+      '0:2': { slots: 20 },
+    },
+    cycle_period_us: 5000,
+  }
+  const gateway = runtime.createAdapter({ type: 'Ethercat', interfaceName: 'eth0', extend })
+  gateway.getBus(0, 2)
   const bus = adapter.getBus(0)
   const hand: DexHandWrapper = bus.getDexHand(1)
   const id: DexHandReply<number> = await hand.getBaseId({ timeoutMs: 30 })

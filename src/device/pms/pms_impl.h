@@ -14,7 +14,6 @@
 namespace encos {
 
 struct Pms::Impl {
-    static constexpr std::chrono::seconds state_timeout{2};
     static constexpr uint8_t kBaseStateUpdated = 1u << 0u;
     static constexpr uint8_t kV48Current1To4Updated = 1u << 1u;
     static constexpr uint8_t kV48AndV19CurrentUpdated = 1u << 2u;
@@ -22,7 +21,6 @@ struct Pms::Impl {
         kBaseStateUpdated | kV48Current1To4Updated | kV48AndV19CurrentUpdated;
 
     bool OnMessage(const MotorPackMsg& message);
-    bool IsStatusValid(std::chrono::steady_clock::time_point now) const;
     std::optional<PmsStatus> GetStatusSnapshot();
     void SendCommand(PmsCommand command);
 
@@ -35,6 +33,9 @@ struct Pms::Impl {
     uint8_t updated_since_callback = 0;
     PmsStatus current_status{};
     std::function<void(const PmsStatus&)> on_status;
+    void ExpireStatusLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::milliseconds state_timeout{2000};
+    uint8_t valid_frames = 0;
     platform::Mutex status_mutex;
     platform::Mutex command_mutex;
 };

@@ -810,18 +810,22 @@ void Finalize(napi_env /*env*/, void* data, void* /*hint*/) {
 }
 napi_value Create(napi_env env, napi_callback_info info) {
     try {
-        std::size_t argc = 1;
-        napi_value argv[1];
+        std::size_t argc = 2;
+        napi_value argv[2];
         Check(napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr));
-        if (argc == 1) {
+        if (argc >= 1) {
             auto path = ReadString(env, argv[0]);
+            bool include_system_device_plugins = false;
+            if (argc == 2) {
+                Check(napi_get_value_bool(env, argv[1], &include_system_device_plugins));
+            }
             if (!path.empty()) {
                 std::lock_guard<std::mutex> lock(manager_mutex);
                 if (!plugin_path.empty() && plugin_path != path) {
                     throw std::invalid_argument(
                         "native plugin path is process-wide and already configured");
                 }
-                encos::SetPluginPath(path);
+                encos::SetPluginPath(path, include_system_device_plugins);
                 plugin_path = std::move(path);
             }
         }

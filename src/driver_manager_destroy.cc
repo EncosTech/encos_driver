@@ -424,6 +424,7 @@ bool EncosDriverManager::DestroyAdapter(BaseAdapter* adapter) {
     {
         platform::LockGuard<platform::Mutex> lock(impl_->object_mutex);
         impl_->adapters.erase(name);
+        impl_->adapter_types.erase(name);
         impl_->adapter_names.erase(adapter);
         impl_->adapter_status_configs.erase(adapter);
         for (auto it = impl_->status_callbacks.begin(); it != impl_->status_callbacks.end();) {

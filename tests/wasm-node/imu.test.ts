@@ -81,3 +81,27 @@ test('IMU wrapper exposes absent optional groups instead of zero-filled values',
   adapter.dispose()
   runtime.dispose()
 })
+
+test('IMU timeout expires quaternion separately and recovers on an identical new frame', async () => {
+  const runtime = await createEncosRuntime()
+  try {
+    const adapter = runtime.createFakeAdapter({ interfaceName: 'fake-imu-timeout' })
+    const imu = adapter.getBus(0).getImu(0)
+    const quaternion = [0xff, 0xff, 0, 0x80, 0, 0x80, 0, 0x80]
+    imu.setStatusTimeout(20)
+    adapter.fake.injectRawMessage(0, 0x0cf03059, quaternion, canFrameFlagEff)
+    expect(imu.getStatus().quaternion).toBeDefined()
+    await new Promise(resolve => setTimeout(resolve, 35))
+    adapter.fake.injectRawMessage(0, 0x0cf02a59, Array(8).fill(0), canFrameFlagEff)
+    const partial = imu.getStatus()
+    expect(partial.angularVelocity).toBeDefined()
+    expect(partial.quaternion).toBeUndefined()
+    adapter.fake.injectRawMessage(0, 0x0cf03059, quaternion, canFrameFlagEff)
+    expect(imu.getStatus().quaternion).toBeDefined()
+    await new Promise(resolve => setTimeout(resolve, 35))
+    expect(imu.getStatus().quaternion).toBeUndefined()
+    expect(imu.getStatus().angularVelocity).toBeUndefined()
+  } finally {
+    runtime.dispose()
+  }
+})

@@ -15,6 +15,7 @@ find_package(IGHEtherCAT REQUIRED)
 
 add_library(EthercatIGHHandle STATIC
     ethercat_igh_handle.cc
+    ethercat_igh_pdo.cc
 )
 target_link_libraries(EthercatIGHHandle PUBLIC
     EthercatBaseHandle
@@ -51,5 +52,13 @@ if(NOT ENCOS_STATIC_MODE)
     target_link_libraries(EthercatIGHPlugin PRIVATE EthercatIGHPluginCore)
     target_include_directories(EthercatIGHPlugin PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+endif()
+
+if(ENCOS_BUILD_TESTS)
+    encos_register_plugin_tests(
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_igh_pdo_test.cc
+        LIBRARIES EthercatIGHHandle
+        INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}
     )
 endif()

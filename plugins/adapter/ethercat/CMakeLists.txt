@@ -12,6 +12,10 @@ if(NOT TARGET EthercatBaseHandle)
 endif()
 
 if(NOT TARGET soem)
+    # 8CAN 网关的 SII 长度可达 24 KiB，每个缓存位对应一个字节。
+    if(NOT DEFINED EC_MAXEEPBITMAP OR EC_MAXEEPBITMAP LESS 1024)
+        set(EC_MAXEEPBITMAP 1024 CACHE STRING "SOEM EEPROM bitmap size" FORCE)
+    endif()
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../external/SOEM
         ${CMAKE_BINARY_DIR}/external/SOEM)
     set_target_properties(soem PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -24,6 +28,7 @@ endif()
 
 add_library(EthercatHandle STATIC
     ethercat_handle.cc
+    ethercat_gateway.cc
 )
 target_link_libraries(EthercatHandle PUBLIC
     EthercatBaseHandle
@@ -54,6 +59,7 @@ endif()
 if(ENCOS_BUILD_TESTS)
     encos_register_plugin_tests(
         SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_recovery_test.cc
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_tx_fragments_test.cc
                 ${CMAKE_CURRENT_SOURCE_DIR}/test/ethercat_discovery_test.cc
         LIBRARIES EthercatHandle FakeAdapterSupport
         INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}

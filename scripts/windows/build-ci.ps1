@@ -26,7 +26,7 @@ $common = @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
     "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake",
     "-DVCPKG_INSTALLED_DIR=$env:ENCOS_VCPKG_INSTALLED_DIR",
     '-DVCPKG_TARGET_TRIPLET=x64-mingw-dynamic', '-DVCPKG_HOST_TRIPLET=x64-mingw-dynamic')
-$plugins = 'ethercat;ethernet;usbSerial;slcan;fake;gsUsb'
+$plugins = 'ethercat;ethernet;ethernetUdp;usbSerial;slcan;fake;gsUsb'
 Invoke-Checked cmake (@('-S', $source, '-B', $BuildDirectory) + $common + @(
     "-DENCOS_STATIC_MODE=$StaticMode", '-DENCOS_ENABLE_INSTALL=OFF',
     '-DENCOS_BUILD_TESTS=ON', "-DENCOS_PLUGINS_LIST=$plugins;testDevice;testClaimDevice"))

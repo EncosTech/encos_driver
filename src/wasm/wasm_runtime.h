@@ -94,6 +94,7 @@ struct BusEntry {
     std::unordered_map<int, std::uint32_t> imu_handles_by_index;
     bool valid = true;
     std::unordered_map<std::uint32_t, DexHand*> dex_hand_handles{};
+    std::unordered_map<std::uint32_t, Device*> device_handles{};
 };
 
 struct MotorEntry {
@@ -141,9 +142,11 @@ public:
     Result<std::uint32_t> AdoptImu(std::uint32_t bus_handle, Imu* imu, int index);
     Result<std::uint32_t> AdoptPms(std::uint32_t bus_handle, Pms* pms);
     Result<std::uint32_t> AdoptDexHand(std::uint32_t bus_handle, DexHand* hand);
+    Result<std::uint32_t> AdoptDevice(std::uint32_t bus_handle, Device* device);
     Result<std::uint32_t> AdoptGlove(std::uint32_t adapter_handle, Glove* glove, int slave_index);
     Result<PmsEntry*> ResolvePms(std::uint32_t handle);
     Result<DexHand*> ResolveDexHand(std::uint32_t handle);
+    Result<Device*> ResolveDevice(std::uint32_t handle);
     Result<GloveEntry*> ResolveGlove(std::uint32_t handle);
     ErrorCode DisposeBus(std::uint32_t handle);
     ErrorCode DisposeMotor(std::uint32_t handle);
@@ -151,6 +154,7 @@ public:
     ErrorCode DisposeImu(std::uint32_t handle);
     ErrorCode DisposePms(std::uint32_t handle);
     ErrorCode DisposeDexHand(std::uint32_t handle);
+    ErrorCode DisposeDevice(std::uint32_t handle);
     ErrorCode DisposeGlove(std::uint32_t handle);
     void RefreshMotorIndices();
     bool IsHandleAlive(std::uint32_t handle);

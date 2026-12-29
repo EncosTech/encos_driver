@@ -14,7 +14,6 @@
 namespace encos {
 
 struct Imu::Impl {
-    static constexpr std::chrono::seconds state_timeout{1};
     bool OnMessage(const MotorPackMsg& message);
     ImuStatus GetStatusSnapshot();
 
@@ -28,6 +27,8 @@ struct Imu::Impl {
     std::chrono::steady_clock::time_point last_quaternion_update{};
     ImuStatus current_status{};
     std::function<void(const ImuStatus&)> on_status;
+    void ExpireStatusLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::milliseconds state_timeout{1000};
     platform::Mutex status_mutex;
 };
 

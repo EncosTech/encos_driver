@@ -18,6 +18,11 @@ public:
         return *manager.impl_;
     }
 
+    static BaseAdapter* CreateTyped(const std::string& type, const std::string& name,
+                                    EncosDriverManager::AdapterFactory create) {
+        return EncosDriverManager::Instance().CreateTypedAdapter(type, name, "", std::move(create));
+    }
+
     static void Reset(EncosDriverManager& manager) {
         manager.ResetForTests();
     }

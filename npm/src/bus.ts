@@ -7,6 +7,7 @@ import { BatteryWrapper } from './battery.js'
 import { ImuWrapper } from './imu.js'
 import { PmsWrapper } from './pms.js'
 import { DexHandWrapper } from './dex-hand.js'
+import { DeviceWrapper } from './device.js'
 import type { MotorOptions, MotorProperties } from './native-types.js'
 import { MotorWrapper } from './motor.js'
 
@@ -20,6 +21,7 @@ export class BusWrapper {
   disposed: boolean
   #pendingMotors = new Map<number, Promise<MotorWrapper>>()
   #dexHands = new Map<number, DexHandWrapper>()
+  #devices = new Map<number, DeviceWrapper>()
   motors: Map<number, MotorWrapper>
   batteries: Map<number, BatteryWrapper>
   imus: Map<number, ImuWrapper>
@@ -181,6 +183,17 @@ export class BusWrapper {
     this.#dexHands.set(baseId, hand)
     return hand
   }
+  /** 加载外部设备插件并获取指定配置的设备。 */
+  getDevice(type: string, config: Record<string, unknown> = {}): DeviceWrapper {
+    const handle = this.#invoke<number>('getDevice', { type, config })
+    const cached = this.#devices.get(handle)
+    if (cached && !cached.disposed) return cached
+    const device = new DeviceWrapper(this, handle)
+    this.#devices.set(handle, device)
+    return device
+  }
+  /** @internal 从总线移除已销毁的设备包装器。 */
+  _forgetDevice(handle: number): void { this.#devices.delete(handle) }
   startImu(): boolean { return this.#invoke('startImu') }
   stopImu(): boolean { return this.#invoke('stopImu') }
   detectExternalDevice(): Promise<boolean> { return this.#invokeAsync('detectExternalDevice') }
@@ -206,6 +219,8 @@ export class BusWrapper {
     if (this.pms) this.pms.disposed = true
     for (const hand of this.#dexHands.values()) hand.disposed = true
     this.#dexHands.clear()
+    for (const device of this.#devices.values()) device.disposed = true
+    this.#devices.clear()
   }
   #invoke<T>(name: string, args: Record<string, unknown> = {}): T {
     this.#assertLive()

@@ -6,16 +6,7 @@ Linux 使用 AF_XDP generic/SKB + copy；Windows 使用 Winsock UDP，不依赖 
 
 ## 源文件与依赖边界
 
-| 层 | 文件 | 职责 |
-| --- | --- | --- |
-| 跨插件协议 | `../utils/emr1/relay_frame.*`、`../utils/emr2/relay_frame.*` | Ethernet与RelayWs共用的协议声明、编解码与协议测试 |
-| 网关载荷约束 | `protocol/gateway_payload.*` | 调用共用双版本编解码，检查EMR1的80帧上限、CAN0–7、方向和flags |
-| 网络报文 | `protocol/ipv4.*` | IPv4地址解析、原始IPv4/UDP帧封装与校验和 |
-| 共用管理协议 | `protocol/gateway_wire.h`、`protocol/management_protocol.*` | EMM1 字段读写、CAN 错误事件校验，无系统 socket 依赖 |
-| 共用业务 | `ethernet_adapter.*`、`ethernet_management.*`、`ethernet_tx_queue.h` | 从站路由、80 帧聚合、有界队列、发现重试、8 路 CAN 初始化、订阅与 logger |
-| 通信契约 | `transport/transport.h`、`transport/datagram.h` | 数据帧通道、已连接 UDP 通道、携带入接口/源地址的广播通道 |
-| Linux | `transport/linux/` | AF_XDP/BPF/broker、POSIX 管理 UDP 与 IP_PKTINFO 广播 |
-| Windows | `transport/windows/` | Winsock、IP Helper 网卡选择、广播接口指定、事件唤醒、UAC 网络配置辅助进程 |
+没有 AF_XDP 的主机可直接选择 [EthernetUdp](../ethernetUdp/README.md)。两插件共享 [ethernetBase](../utils/ethernetBase/) 中的网关会话、网络配置、UDP 实现、TSN 和 PIN 控制逻辑。Linux AF_XDP 及 broker 留在本插件的 `transport/linux/`。两个插件同时安装时共享 EthernetNetworkHelperExecutable（独占配置和门控使用 CAP_NET_ADMIN）及 EthernetPinClockExecutable。切换插件类型前先销毁同名接口的旧实例。
 
 共用EMR1在`plugins/adapter/utils/emr1`维护，仍编入Base库并沿用原导出函数，避免改变DLL依赖；旧公开头`relay/relay_frame.h`转发到新位置，安装时同时提供新头。
 
@@ -60,16 +51,26 @@ sudo setcap cap_ipc_lock=ep ~/motor_cli/build/emcli
 encos::SetPluginPath("/home/bismarck/motor_driver/build/plugins");
 auto interfaces = encos::GetAvailableInterface("Ethernet"); // 只返回网卡名
 auto* adapter = encos::MakeAdapter("Ethernet", "enx6c1ff7bd2e87");
-auto buses = adapter->GetBuses(); // 所有已发现slave的8路CAN
+auto buses = adapter->GetBuses(); // 所有已发现slave的实际 CAN 通道
 auto* bus = adapter->GetBus(9, 4); // 192.168.100.10，slave 9，CAN4
 // 使用结束后 encos::DeleteAdapter(adapter);
 ```
 
-新版核心库和插件必须一起使用。多个slave共享同一AF_XDP队列，各自独立排队和续租；使用UUID检测重复slave ID并报错。运行中新增板卡需重建适配器刷新发现结果。旧`网卡@IP`入口只保留给历史工具兼容。
+新版核心库和插件必须一起使用。多个从站共享同一组 AF_XDP 队列，各自独立排队和续租。使用UUID检测重复slave ID并报错。运行中新增板卡需重建适配器刷新发现结果。旧`网卡@IP`入口只保留给历史工具兼容。
 
 动态模式的辅助进程负责建立 XSK/UMEM、挂接 BPF，并通过私有 Unix socket 传递文件描述符。
 主进程直接操作 AF_XDP 环；辅助进程不转发 CAN 数据。初始化时的普通 UDP 空帧仅用于建立邻居项。
 连接退出会清理自己的 XDP 程序；不会覆盖网卡上已经存在的 XDP 程序。
+
+## Linux RX 多队列
+
+创建时从 `/sys/class/net/<网卡>/queues/rx-*` 读取实际队列编号。编号可以不连续，必须包含 0 且全部在 0–63 范围内。保留网卡队列配置和 RSS 规则。每条 RX 队列使用独立的 XSK 和 UMEM，按真实编号登记到同一个 XSKMAP。BPF 只重定向匹配的网关报文，缺少映射时放行。业务发送仍使用队列 0，其他队列只接收。
+
+每条队列的 UMEM 为 2048 × 2048 字节，即 4 MiB。8 条约 32 MiB，64 条约 256 MiB，另需预留环及其他内存。若创建失败，根据报错的网卡名、队列编号及阶段检查内存、memlock 限额、文件描述符上限和驱动支持。任一队列失败会终止创建。只有全部队列完成映射和 FILL 预填、复核接口和队列成功后，才挂载一次 BPF 并发出数据心跳。
+
+单个 Worker 每轮最多取 64 个描述符，多队列时每条最多取 16 个，预算用完后下轮从下一条继续。同一队列保序，跨队列没有全局顺序保证。T7 在用户态读取每个 RX 描述符时采集。设置 `ENCOS_ETHERNET_STATS=1` 后，正常退出时输出每条 `rx-N` 的接收计数及汇总。单个流可能只落在一个队列，多队列验收应使用多个来源并核对非零队列的收包计数。
+
+运行中不支持热调整队列。调整前先停止收发并销毁适配器，调整完成后重新创建。遇到控制连接断开、接口变化或轮询报错，同样需要检查网卡状态并重建。动态部署、升级和回滚须成套替换核心库、插件、辅助程序及 `ethernet_xdp.bpf.o`，旧 broker 协议和过滤器布局会被拒绝。静态应用需重新链接，回滚到旧版本时还需恢复单 RX 队列配置。
 
 ## 静态模式
 
@@ -101,10 +102,10 @@ Windows 静态模式直接配置网卡，需要以管理员权限运行最终程
 - 每个 UDP 数据报最多 80 条记录；单条 CAN 数据最多 8 字节，支持经典 CAN 和 CANFD 格式。
 - flags bit0=EXT、bit1=FD、bit2=BRS、bit3=RTR，复用已有 Relay 编解码器。FD+BRS 为 `0x06`。
 - 默认仲裁段 1 Mbps、数据段 5 Mbps，可通过 `extend` 配置；BRS 决定该帧是否使用数据段速率，flags 不编码任意波特率值。
-- 仅支持 IPv4 直连、无 VLAN、无 IP options、无 IP 分片；绑定网卡队列 0。要求单个RX队列，多队列配置会报错，可使用ethtool将接收队列数设为1。
+- 仅支持 IPv4 直连、无 VLAN、无 IP options、无 IP 分片。
 - 网关为单客户端，插件每秒发送当前协议版本的空心跳；换客户端应留出网关约 5 秒租约过期时间。
 - 不提供 UDP 重传或可靠送达保证。主机发送队列有界，队列满时报错。
-- 每个slave暴露 CAN0–7，主机索引为 `(slave_id << 16) | can_id`。
+- 每个 slave 按握手结果暴露 1–8 条 CAN 通道，主机索引为 `(slave_id << 16) | can_id`。
 
 ## 历史硬件验证状态（其中显式IP链接为旧版写法）
 
@@ -154,7 +155,7 @@ stress 原有 `--drain-delay-ms` 默认为200ms；工作区 emcli 现会显示�
 
 ## CAN 初始化
 
-每次创建 Ethernet 适配器时，插件会通过 EMM1 / UDP 5001 对每个已发现从站的 CAN0–7 发送生效时序配置：默认仲裁段 **1 Mbps / 75%**，CANFD 数据段 **5 Mbps / 87.5%**。
+每次创建 Ethernet 适配器时，插件会通过 EMM1 / UDP 5001 对每个已发现从站的实际通道 发送生效时序配置：默认仲裁段 **1 Mbps / 75%**，CANFD 数据段 **5 Mbps / 87.5%**。
 可在创建时通过 `extend` 的公共字段或 `buses` 覆盖各通道参数；运行期可通过
 `UpdateBusExtend` 增量更新指定通道，未提供字段保留当前值。详见[插件配置指南](../../../docs/plugin.md#31-扩展配置extend)。
 这些默认值由上位机提供，初始化不依赖板端默认时序，也不写 Flash。
@@ -214,11 +215,11 @@ Windows 映射到 `THREAD_PRIORITY_HIGHEST`，不修改进程优先级，也不�
 
 ## 独立插件测试
 
-无需启用全工程测试，也可单独构建 Ethernet 测试（依赖 GTest）：
+启用项目测试后，可按名称筛选 Ethernet 用例（依赖 GTest）：
 
 ```sh
 cmake -S . -B build -DENCOS_ETHERNET_BUILD_TESTS=ON
-cmake --build build --target EthernetTests
+cmake --build build --target EncosMotorDriverPluginsTests
 ctest --test-dir build --output-on-failure -R '^Ethernet'
 ```
 
@@ -258,7 +259,7 @@ uptime 按 32 位串行数比较；回退触发新的身份和请求 ID 关联�
 状态变化。应用需检查 `Ok()` 并重新创建适配器；库不把未知结果的电机命令自动重试为另一协议。
 
 接收同时识别 EMR1/EMR2；EMR2 每个 UDP 数据报仅允许一个完整协议包。EMR1 保留连续协议包的旧接收行为，但数据报仍限制 1448 字节和总计 80 条记录。公共解码器保留可选 TLV 元数据，
-当前电机回调仍只交付 CAN 消息，Ethernet 不消费时间戳、时钟域或执行时间扩展，也不实现 TSN 调度。
+电机回调交付 CAN 消息。Linux 可通过适配器级 tsn.enabled 开启门控，通过 tsn.sample_every 开启 EMR2 PIN 时间戳采样，采样结果由独立回调交付。
 
 能力查询使用 14/15，避开网关既有的 IP 配置 10/11 与命令 12/13。旧版主机使用 10/11 的 EMR2 自动探测需要同步升级；EMR1 数据与既有管理命令保持兼容。
 

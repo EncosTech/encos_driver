@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -67,8 +68,18 @@ public:
     ~Pms();
 
     /**
+     * @brief 设置当前设备的状态缓存超时，三类 PMS 帧均需在有效期内。
+     * @param timeout 超时时间，默认 2000 ms，0 表示关闭时间限制。
+     * @throws std::invalid_argument 超时时间为负数。
+     */
+    void SetStatusTimeout(std::chrono::milliseconds timeout);
+
+    /** @brief 获取当前设备的状态缓存超时，0 表示关闭时间限制。 */
+    std::chrono::milliseconds GetStatusTimeout() const;
+
+    /**
      * @brief 获取 PMS 状态快照
-     * @return PMS 完整状态；任一状态帧超过 2 秒未更新时返回空
+     * @return PMS 完整状态；任一状态帧缺失或超时时返回空
      */
     std::optional<PmsStatus> GetStatus();
 

@@ -68,6 +68,9 @@ ENCOS_API BaseAdapter* MakeAdapter(const std::string& adapter_type,
  */
 ENCOS_API void SetPluginPath(const std::string& path);
 
+/** @brief 设置主插件目录，可在 Linux 上同时查找系统安装的设备插件 */
+ENCOS_API void SetPluginPath(const std::string& path, bool include_system_device_plugins);
+
 /**
  * @brief 获取所有可用的适配器类型
  * @return 适配器类型名称列表
@@ -139,6 +142,13 @@ ENCOS_API bool DeleteDevice(Device* device);
  *
  */
 ENCOS_API std::vector<std::string> GetAvailableDeviceTypes();
+
+/** @brief 获取可加载且提供控制入口的动态设备插件类型 */
+ENCOS_API std::vector<std::string> GetControllableDeviceTypes();
+
+/** @brief 调用动态设备插件的可选控制入口，缺少入口或操作失败时抛出异常 */
+ENCOS_API nlohmann::json InvokeDeviceControl(Device* device, const std::string& operation,
+                                             const nlohmann::json& args);
 
 /**
  * @brief 删除管理器拥有的手套整手视图

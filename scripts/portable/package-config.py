@@ -9,14 +9,15 @@ import re
 import subprocess
 import sys
 
-PLUGINS = {"Can", "Ethercat", "UsbSerial", "Slcan", "Fake", "RelayWs", "EthercatIGH", "Ethernet"}
+PLUGINS = {"Can", "Ethercat", "UsbSerial", "Slcan", "Fake", "RelayWs", "EthercatIGH", "Ethernet", "EthernetUdp"}
 LICENSE = "MIT AND GPL-3.0-or-later AND GPL-2.0-only AND LGPL-2.1-only AND LGPL-3.0-or-later AND BSD-2-Clause AND BSD-3-Clause AND Zlib"
 HELPERS = ("set_socketcan_capabilities.sh", "set_ethercat_capabilities.sh",
            "set_thread_priority_capability.sh", "set_ethernet_capabilities.sh",
-           "set_pin_clock_capabilities.sh")
+           "set_ethernet_network_capabilities.sh", "set_pin_clock_capabilities.sh")
 BASE_FILES = ("include/encos/encos/encos_driver.h", "lib/libencosdriver.so", "lib/libencosdriver_base.so",
               "lib/cmake/encos_driver/encos_driverConfig.cmake",
               "lib/encosPlugins/CanFdBrokerExecutable", "lib/encosPlugins/EthercatFdBrokerExecutable",
+              "lib/encosPlugins/EthernetNetworkHelperExecutable",
               "lib/encosPlugins/ThreadPriorityHelper", "libexec/encos/EthernetPinClockExecutable",
               "lib/udev/rules.d/70-encos-ptp.rules")
 HEADER = "#!/bin/sh\n# SPDX-FileCopyrightText: 2026 Encos\n# SPDX-License-Identifier: MIT\n"

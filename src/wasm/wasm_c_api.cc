@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Encos
 // SPDX-License-Identifier: MIT
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #ifdef __EMSCRIPTEN__
@@ -10,6 +11,7 @@
 #endif
 #include <exception>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <variant>
 
@@ -144,6 +146,27 @@ encos::wasm::Result<int> GetFakeRawMessageCount(std::uint32_t adapter_handle) {
 encos::wasm::Result<encos::MotorMessage> GetFakeRawMessage(std::uint32_t adapter_handle,
                                                            int message_index) {
     return encos::wasm::Store().FakeRawMessageAt(adapter_handle, message_index);
+}
+
+template <typename Function>
+int WithStatusDevice(std::uint32_t handle, Function apply) {
+    auto& store = encos::wasm::Store();
+    if (auto motor = store.ResolveMotor(handle); motor.Ok()) {
+        apply(*motor.value->motor);
+    } else if (auto battery = store.ResolveBattery(handle); battery.Ok()) {
+        apply(*battery.value->battery);
+    } else if (auto imu = store.ResolveImu(handle); imu.Ok()) {
+        apply(*imu.value->imu);
+    } else if (auto pms = store.ResolvePms(handle); pms.Ok()) {
+        apply(*pms.value->pms);
+    } else if (auto glove = store.ResolveGlove(handle); glove.Ok()) {
+        apply(*glove.value->glove);
+    } else {
+        return ToInt(
+            encos::wasm::SetResultError(ErrorCode::InvalidHandle, "invalid status device handle"));
+    }
+    encos::wasm::SetOk();
+    return ToInt(ErrorCode::Ok);
 }
 
 }  // namespace
@@ -420,6 +443,40 @@ int encos_motor_get_index(std::uint32_t motor_handle, int* out_motor_idx) {
         return ToInt(ErrorCode::Ok);
     } catch (...) {
         return ToInt(CatchException("encos_motor_get_index"));
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int encos_set_status_timeout(std::uint32_t handle, int timeout_ms) {
+    try {
+        if (timeout_ms < 0) {
+            return ToInt(
+                encos::wasm::SetResultError(ErrorCode::InvalidArgument, "negative status timeout"));
+        }
+        return WithStatusDevice(handle, [timeout_ms](auto& device) {
+            device.SetStatusTimeout(std::chrono::milliseconds(timeout_ms));
+        });
+    } catch (...) {
+        return ToInt(CatchException("encos_set_status_timeout"));
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+int encos_get_status_timeout(std::uint32_t handle, int* out_timeout_ms) {
+    try {
+        auto code = RequirePointer(out_timeout_ms, "out_timeout_ms");
+        if (code != ErrorCode::Ok) {
+            return ToInt(code);
+        }
+        return WithStatusDevice(handle, [out_timeout_ms](const auto& device) {
+            const auto value = device.GetStatusTimeout().count();
+            if (value > std::numeric_limits<int>::max()) {
+                throw std::overflow_error("status timeout exceeds int range");
+            }
+            *out_timeout_ms = static_cast<int>(value);
+        });
+    } catch (...) {
+        return ToInt(CatchException("encos_get_status_timeout"));
     }
 }
 

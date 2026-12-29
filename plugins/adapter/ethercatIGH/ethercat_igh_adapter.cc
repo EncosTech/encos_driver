@@ -16,21 +16,15 @@
 namespace encos {
 
 std::unordered_map<int, Bus*> EthercatIGHAdapter::GetBuses() {
-    // 根据 handle 返回的每个 slave 的 bus 数量，生成稳定的 bus 索引。
     std::unordered_map<int, Bus*> buses;
-    auto bus_sizes = ec_master_->GetBusSizes();
-    for (int slave_idx = 0; slave_idx < static_cast<int>(bus_sizes.size()); ++slave_idx) {
-        for (int bus_idx = 0; bus_idx < bus_sizes[slave_idx]; ++bus_idx) {
-            auto bus = GetBus(slave_idx, bus_idx);
-            buses[bus->GetBusIndex()] = bus;
-        }
+    for (const int index : ec_master_->GetBusIndices()) {
+        buses.emplace(index, GetBus(index));
     }
     return buses;
 }
 
 bool EthercatIGHAdapter::Ok() {
-    // 实例存在即认为可用。
-    return ec_master_ != nullptr;
+    return ec_master_ && ec_master_->Ok();
 }
 
 bool EthercatIGHAdapter::UpdateBusExtend(const std::string& extend_json) {
@@ -39,6 +33,7 @@ bool EthercatIGHAdapter::UpdateBusExtend(const std::string& extend_json) {
     }
     const auto extend = AdapterExtend::Parse(extend_json);
     ethercat::RejectCyclePeriodUpdate(extend);
+    ethercat::RejectPdoUpdate(extend);
     adapter_update::WarnIgnoredCommonFields(extend, Logger());
     if (!ec_master_->ApplyCanTimingUpdates(extend)) {
         throw std::runtime_error("EthercatIGH bus timing update was rejected");
@@ -65,6 +60,11 @@ EthercatIGHAdapter::EthercatIGHAdapter(const std::string& interface_name,
     : BaseAdapter(interface_name, logger_name, log_level) {
     // 直连模式：构造后直接创建 IGH handle，并将回调绑定到 BaseAdapter::OnMessage。
     ec_master_ = std::make_shared<EthercatIGHHandle>(interface_name, Logger(), extend);
+    SetPdoBusValidator(
+        [this](int slave, int bus) {
+            return ec_master_->GatewayScanLimit(slave, bus);
+        },
+        ec_master_->CyclePeriod());
     ec_master_->SetReceiveCallback([this](const MotorMessages& messages) {
         this->OnMessage(messages);
     });

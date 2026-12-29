@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Encos
 // SPDX-License-Identifier: MIT
 
+import { getStatusTimeout, setStatusTimeout } from './native.js'
 import type { AdapterWrapper } from './adapter.js'
 import type { GloveStatus, GloveCalibrationStatusValue, StatusCallback } from './native-types.js'
 function normalizeStatus(value: (number | null)[][]): GloveStatus {
@@ -10,6 +11,16 @@ export class GloveWrapper {
   disposed = false
   constructor(readonly adapter: AdapterWrapper, readonly handle: number, readonly slaveIndex: number) {}
   get runtime() { return this.adapter.runtime }
+  /** 状态缓存超时，单位为毫秒，0 关闭时间限制。 */
+  setStatusTimeout(timeoutMs: number): void {
+    this.#assertLive()
+    setStatusTimeout(this.runtime, this.handle, timeoutMs)
+  }
+  getStatusTimeout(): number {
+    this.#assertLive()
+    return getStatusTimeout(this.runtime, this.handle)
+  }
+
   getStatus(): GloveStatus {
     this.#assertLive()
     return normalizeStatus(this.runtime._invoke('glove.getStatus', { handle: this.handle }))

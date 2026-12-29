@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { NumericBuffer } from './backend.js'
-import { allocU32, assertOk, getI32 } from './native.js'
+import { allocU32, assertOk, getI32, getStatusTimeout, setStatusTimeout } from './native.js'
 import type {
   CFunction,
   ControlResult,
@@ -33,6 +33,16 @@ export class MotorWrapper {
     this.handle = handle
     this.#index = index
     this.disposed = false
+  }
+
+  /** 状态缓存超时，单位为毫秒，0 关闭时间限制。 */
+  setStatusTimeout(timeoutMs: number): void {
+    this.#assertLive()
+    setStatusTimeout(this.runtime, this.handle, timeoutMs)
+  }
+  getStatusTimeout(): number {
+    this.#assertLive()
+    return getStatusTimeout(this.runtime, this.handle)
   }
 
   getStatus(lifeCycleDeduction = 1): StatusResult {

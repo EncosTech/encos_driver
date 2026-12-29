@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <dylib.hpp>
 #include <functional>
@@ -10,6 +11,7 @@
 #endif
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -38,10 +40,32 @@ platform::Mutex plugin_loader_mutex;
 using CreateAdapterFunc = BaseAdapter*(const char*, const char*, int);
 using CreateAdapterExtendFunc = BaseAdapter*(const char*, const char*, int, const char*);
 
-std::map<std::string, std::shared_ptr<dylib::library>> loaded_device_plugins;
+struct LoadedDevicePlugin {
+    platform::fs::path path;
+    std::shared_ptr<dylib::library> library;
+};
+std::map<std::string, LoadedDevicePlugin> loaded_device_plugins;
 platform::Mutex device_plugin_loader_mutex;
 
 namespace {
+
+std::atomic<bool> include_system_device_plugins{false};
+
+std::vector<platform::fs::path> DevicePluginDirs() {
+    std::vector<platform::fs::path> dirs{platform::PluginDir()};
+#if defined(__linux__)
+    if (include_system_device_plugins.load()) {
+        for (const platform::fs::path& dir : {platform::fs::path(ENCOS_PLUGIN_INSTALL_PATH),
+                                              platform::fs::path("/usr/lib/encosPlugins"),
+                                              platform::fs::path("/usr/local/lib/encosPlugins")}) {
+            if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) {
+                dirs.push_back(dir);
+            }
+        }
+    }
+#endif
+    return dirs;
+}
 
 template <typename Function>
 Function* LoadPluginFunction(dylib::library& library, const char* name) {
@@ -84,7 +108,11 @@ std::shared_ptr<dylib::library> AcquireDeviceLibrary(const std::string& device_t
         platform::LockGuard<platform::Mutex> lock(device_plugin_loader_mutex);
         const auto cached = loaded_device_plugins.find(device_type);
         if (cached != loaded_device_plugins.end()) {
-            return cached->second;
+            if (cached->second.path != plugin_path) {
+                throw std::runtime_error(
+                    "PluginLoader: Device type already loaded from another path: " + device_type);
+            }
+            return cached->second.library;
         }
     }
     if (!platform::fs::exists(plugin_path)) {
@@ -92,18 +120,13 @@ std::shared_ptr<dylib::library> AcquireDeviceLibrary(const std::string& device_t
                                  plugin_path.string());
     }
     // dlopen MUST 在锁外执行，避免慢插件阻塞其它线程的设备创建。
-    auto library = std::make_shared<dylib::library>(plugin_path.string());
-    platform::LockGuard<platform::Mutex> lock(device_plugin_loader_mutex);
-    const auto cached = loaded_device_plugins.find(device_type);
-    if (cached != loaded_device_plugins.end()) {
-        return cached->second;
-    }
-    return loaded_device_plugins.emplace(device_type, std::move(library)).first->second;
+    return std::make_shared<dylib::library>(plugin_path.string());
 }
 
 const DeviceDriverDescriptorV1* ResolveDeviceDriverFromPath(const std::string& device_type,
                                                             const platform::fs::path& plugin_path) {
-    const auto library = AcquireDeviceLibrary(device_type, plugin_path);
+    const auto path = platform::fs::canonical(plugin_path);
+    const auto library = AcquireDeviceLibrary(device_type, path);
     const DeviceDriverDescriptorV1* (*factory)() = nullptr;
     try {
         factory =
@@ -120,18 +143,66 @@ const DeviceDriverDescriptorV1* ResolveDeviceDriverFromPath(const std::string& d
     }
     const DeviceDriverDescriptorV1* descriptor = factory();
     ValidateDeviceDescriptor(device_type, descriptor);
+    platform::LockGuard<platform::Mutex> lock(device_plugin_loader_mutex);
+    const auto result =
+        loaded_device_plugins.try_emplace(device_type, LoadedDevicePlugin{path, library});
+    if (result.first->second.path != path) {
+        throw std::runtime_error("PluginLoader: Device type already loaded from another path: " +
+                                 device_type);
+    }
     return descriptor;
 }
 
 const DeviceDriverDescriptorV1* LoadDeviceDriver(const std::string& device_type) {
-    return ResolveDeviceDriverFromPath(
-        device_type, platform::DeviceLibraryPath(platform::PluginDir(), device_type));
+    if (device_type.empty() || device_type.find_first_of("/\\:") != std::string::npos ||
+        device_type.find('\0') != std::string::npos) {
+        throw std::invalid_argument("Invalid device plugin type");
+    }
+    const auto dirs = DevicePluginDirs();
+    for (const auto& dir : dirs) {
+        const auto path = platform::DeviceLibraryPath(dir, device_type);
+        std::error_code error;
+        if (platform::fs::is_regular_file(path, error)) {
+            return ResolveDeviceDriverFromPath(device_type, path);
+        }
+    }
+    throw std::runtime_error("PluginLoader: Device plugin file not found: " +
+                             platform::DeviceLibraryPath(dirs.front(), device_type).string());
+}
+
+DeviceControlV1* FindDeviceControl(const std::string& type) {
+    std::shared_ptr<dylib::library> library;
+    {
+        platform::LockGuard<platform::Mutex> lock(device_plugin_loader_mutex);
+        library = loaded_device_plugins.at(type).library;
+    }
+    try {
+        return LoadPluginFunction<DeviceControlV1>(*library, "InvokeDeviceControlV1");
+    } catch (const std::exception&) {
+        return nullptr;
+    }
 }
 
 }  // namespace
 
 const DeviceDriverDescriptorV1* LookupDeviceDriver(const std::string& device_type) {
     return LoadDeviceDriver(device_type);
+}
+
+nlohmann::json InvokeDeviceControl(Device* device, const std::string& operation,
+                                   const nlohmann::json& args) {
+    if (device == nullptr || operation.empty() || operation.find('\0') != std::string::npos) {
+        throw std::invalid_argument("Invalid device or control operation");
+    }
+    auto guard = device->AcquireOperation();
+    const auto& type = device->Type();
+    auto* control = FindDeviceControl(type);
+    if (control == nullptr) {
+        throw std::runtime_error("Device plugin does not provide control: " + type);
+    }
+    nlohmann::json result;
+    control(*device, operation.c_str(), args, result);
+    return result;
 }
 
 namespace {
@@ -161,7 +232,7 @@ BaseAdapter* EncosDriverManager::CreateAdapter(const std::string& adapter_type,
     const std::string extend_json = extend.dump();
     // 空信封不触发增量更新，使工厂收到的配置串与既有行为逐字节一致。
     const std::string update_json = extend.empty() ? std::string{} : extend_json;
-    auto* adapter = CreateAdapterWithFactory(interface_name, update_json, [=]() {
+    auto* adapter = CreateTypedAdapter(adapter_type, interface_name, update_json, [=]() {
         platform::LockGuard<platform::Mutex> lock(plugin_loader_mutex);
         std::string logger_name = logger_name_;
         if (logger_name.empty()) {
@@ -208,7 +279,12 @@ BaseAdapter* EncosDriverManager::CreateAdapter(const std::string& adapter_type,
 }
 
 void SetPluginPath(const std::string& path) {
+    SetPluginPath(path, false);
+}
+
+void SetPluginPath(const std::string& path, bool system_device_plugins) {
     platform::SetEnv("ENCOS_PLUGIN_PATH", path);
+    include_system_device_plugins.store(system_device_plugins);
 }
 
 std::vector<std::string> GetAvailableAdapterTypes() {
@@ -258,53 +334,58 @@ std::vector<std::string> GetAvailableAdapterTypes() {
     return adapter_types;
 }
 
-std::vector<std::string> GetAvailableDeviceTypes() {
+namespace {
+std::vector<std::string> DiscoverDeviceTypes(bool require_control) {
     std::vector<std::string> device_types;
-    auto plugin_dir = platform::PluginDir();
-    if (!platform::fs::exists(plugin_dir) || !platform::fs::is_directory(plugin_dir)) {
-        return device_types;
-    }
-
-    // 先无锁收集候选文件，避免在扫描与 dlopen 期间持有全局锁。
-    std::vector<std::pair<std::string, platform::fs::path>> candidates;
-    for (const auto& entry : platform::fs::directory_iterator(plugin_dir)) {
-        if (!platform::fs::is_regular_file(entry.path())) {
-            continue;
-        }
-        std::string filename = entry.path().filename().string();
-        std::string device_type;
+    std::set<std::string> candidates;
+    for (const auto& dir : DevicePluginDirs()) {
+        std::error_code error;
+        auto entry = platform::fs::directory_iterator(dir, error);
+        for (; !error && entry != platform::fs::directory_iterator{}; entry.increment(error)) {
+            std::error_code status_error;
+            if (!entry->is_regular_file(status_error)) {
+                continue;
+            }
+            const auto filename = entry->path().filename().string();
 #ifdef _WIN32
-        const std::string suffix = "Device.dll";
-        if (filename.size() > suffix.size() &&
-            filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            device_type = filename.substr(0, filename.size() - suffix.size());
-        }
+            constexpr std::string_view prefix = "";
+            constexpr std::string_view suffix = "Device.dll";
 #else
-        const std::string prefix = "lib";
-        const std::string suffix = "Device.so";
-        if (filename.size() > prefix.size() + suffix.size() &&
-            filename.compare(0, prefix.size(), prefix) == 0 &&
-            filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            device_type =
-                filename.substr(prefix.size(), filename.size() - prefix.size() - suffix.size());
-        }
+            constexpr std::string_view prefix = "lib";
+            constexpr std::string_view suffix = "Device.so";
 #endif
-        if (device_type.empty() || IsHiddenDeviceType(device_type)) {
+            if (filename.size() <= prefix.size() + suffix.size() ||
+                filename.compare(0, prefix.size(), prefix) != 0 ||
+                filename.compare(filename.size() - suffix.size(), suffix.size(), suffix) != 0) {
+                continue;
+            }
+            candidates.insert(
+                filename.substr(prefix.size(), filename.size() - prefix.size() - suffix.size()));
+        }
+    }
+    for (const auto& device_type : candidates) {
+        if (IsHiddenDeviceType(device_type)) {
             continue;
         }
-        candidates.emplace_back(std::move(device_type), entry.path());
-    }
-
-    for (const auto& [device_type, path] : candidates) {
         try {
-            ResolveDeviceDriverFromPath(device_type, path);
-            device_types.push_back(device_type);
+            LoadDeviceDriver(device_type);
+            if (!require_control || FindDeviceControl(device_type) != nullptr) {
+                device_types.push_back(device_type);
+            }
         } catch (const std::exception&) {
             // Skip plugins that cannot be loaded or fail descriptor validation
         }
     }
-    std::sort(device_types.begin(), device_types.end());
     return device_types;
+}
+}  // namespace
+
+std::vector<std::string> GetAvailableDeviceTypes() {
+    return DiscoverDeviceTypes(false);
+}
+
+std::vector<std::string> GetControllableDeviceTypes() {
+    return DiscoverDeviceTypes(true);
 }
 
 namespace {

@@ -30,9 +30,9 @@ case "$1" in
         fi
         if [ -f "${ETHERNET_CAP_SCRIPT}" ]; then
             "${ETHERNET_CAP_SCRIPT}" "@CPACK_PACKAGING_INSTALL_PREFIX@" || true
-        else
-            echo "Warning: Capability setting script not found at ${ETHERNET_CAP_SCRIPT}" >&2
-            echo "Please manually run: sudo setcap cap_net_raw,cap_net_admin,cap_bpf+ep @CPACK_PACKAGING_INSTALL_PREFIX@/@ENCOS_PLUGIN_INSTALL_LIBDIR@/EthernetXdpBrokerExecutable" >&2
+        fi
+        if [ -f "${SCRIPT_DIR}/set_ethernet_network_capabilities.sh" ]; then
+            "${SCRIPT_DIR}/set_ethernet_network_capabilities.sh" "@CPACK_PACKAGING_INSTALL_PREFIX@" || true
         fi
         if [ -f "${PRIORITY_CAP_SCRIPT}" ]; then
             "${PRIORITY_CAP_SCRIPT}" "@CPACK_PACKAGING_INSTALL_PREFIX@" || true

@@ -5,6 +5,7 @@
 
 #include "bus/bus.h"
 #include "device/imu/imu_impl.h"
+#include "device/status_timeout.h"
 #include "encos/driver_manager.h"
 
 namespace encos {
@@ -96,6 +97,7 @@ bool Imu::Impl::OnMessage(const MotorPackMsg& message) {
             status_changed = true;
         }
         if (status_changed) {
+            ExpireStatusLocked(now);
             snapshot = current_status;
             callback = on_status;
         }
@@ -110,19 +112,23 @@ bool Imu::Impl::OnMessage(const MotorPackMsg& message) {
 ImuStatus Imu::Impl::GetStatusSnapshot() {
     platform::LockGuard<platform::Mutex> lock(status_mutex);
     const auto now = std::chrono::steady_clock::now();
-    if (now - last_acceleration_update > state_timeout) {
+    ExpireStatusLocked(now);
+    return current_status;
+}
+
+void Imu::Impl::ExpireStatusLocked(std::chrono::steady_clock::time_point now) {
+    if (detail::StatusExpired(now, last_acceleration_update, state_timeout)) {
         current_status.acceleration.reset();
     }
-    if (now - last_angular_velocity_update > state_timeout) {
+    if (detail::StatusExpired(now, last_angular_velocity_update, state_timeout)) {
         current_status.angular_velocity.reset();
     }
-    if (now - last_euler_angle_update > state_timeout) {
+    if (detail::StatusExpired(now, last_euler_angle_update, state_timeout)) {
         current_status.euler_angle.reset();
     }
-    if (now - last_quaternion_update > state_timeout) {
+    if (detail::StatusExpired(now, last_quaternion_update, state_timeout)) {
         current_status.quaternion.reset();
     }
-    return current_status;
 }
 
 Imu::Imu(Bus* bus, uint16_t imu_idx, LoggerPtr logger,
@@ -151,6 +157,17 @@ ImuStatus Imu::GetStatus() {
 
 void Imu::OnMessage(const MotorPackMsg& message) {
     (void) impl_->OnMessage(message);
+}
+
+void Imu::SetStatusTimeout(std::chrono::milliseconds timeout) {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
+    detail::ConfigureStatusTimeout(*impl_, timeout);
+}
+
+std::chrono::milliseconds Imu::GetStatusTimeout() const {
+    auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(const_cast<Imu*>(this));
+    platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    return impl_->state_timeout;
 }
 
 void Imu::SetOnStatus(std::function<void(const ImuStatus&)> callback) {

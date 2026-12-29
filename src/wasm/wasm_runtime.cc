@@ -859,6 +859,22 @@ Result<std::uint32_t> RuntimeStore::AdoptDexHand(std::uint32_t parent, DexHand* 
     handles.emplace(handle, hand);
     return Result<std::uint32_t>::Success(handle);
 }
+Result<std::uint32_t> RuntimeStore::AdoptDevice(std::uint32_t parent, Device* device) {
+    auto bus = ResolveBus(parent);
+    if (!bus.Ok() || device == nullptr) {
+        return Result<std::uint32_t>::Failure(ErrorCode::InvalidHandle,
+                                              "invalid parent or external device");
+    }
+    auto& handles = bus.value->device_handles;
+    for (const auto& [handle, pointer] : handles) {
+        if (pointer == device) {
+            return Result<std::uint32_t>::Success(handle);
+        }
+    }
+    const auto handle = AllocateHandle();
+    handles.emplace(handle, device);
+    return Result<std::uint32_t>::Success(handle);
+}
 Result<std::uint32_t> RuntimeStore::AdoptGlove(std::uint32_t parent, Glove* pointer,
                                                int slave_index) {
     if (!ResolveAdapter(parent).Ok() || !pointer)
@@ -884,6 +900,15 @@ Result<DexHand*> RuntimeStore::ResolveDexHand(std::uint32_t handle) {
         }
     }
     return Result<DexHand*>::Failure(ErrorCode::InvalidHandle, "invalid DexHand handle");
+}
+Result<Device*> RuntimeStore::ResolveDevice(std::uint32_t handle) {
+    for (const auto& entry : buses_) {
+        const auto& handles = entry.second.device_handles;
+        if (auto it = handles.find(handle); it != handles.end()) {
+            return Result<Device*>::Success(it->second);
+        }
+    }
+    return Result<Device*>::Failure(ErrorCode::InvalidHandle, "invalid external device handle");
 }
 Result<GloveEntry*> RuntimeStore::ResolveGlove(std::uint32_t handle) {
     auto it = gloves_.find(handle);
@@ -993,6 +1018,26 @@ ErrorCode RuntimeStore::DisposeDexHand(std::uint32_t handle) {
         auto& handles = entry.second.dex_hand_handles;
         for (auto it = handles.begin(); it != handles.end();) {
             if (it->second == hand) {
+                it = handles.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    return ErrorCode::Ok;
+}
+ErrorCode RuntimeStore::DisposeDevice(std::uint32_t handle) {
+    auto result = ResolveDevice(handle);
+    if (!result.Ok()) {
+        return result.code;
+    }
+    if (!EncosDriverManager::Instance().DestroyDevice(result.value)) {
+        return ErrorCode::OperationFailed;
+    }
+    for (auto& entry : buses_) {
+        auto& handles = entry.second.device_handles;
+        for (auto it = handles.begin(); it != handles.end();) {
+            if (it->second == result.value) {
                 it = handles.erase(it);
             } else {
                 ++it;
@@ -1116,7 +1161,7 @@ ErrorCode RuntimeStore::DisposeBus(std::uint32_t handle) {
 bool RuntimeStore::IsHandleAlive(std::uint32_t handle) {
     return ResolveAdapter(handle).Ok() || ResolveBus(handle).Ok() || ResolveMotor(handle).Ok() ||
            ResolveBattery(handle).Ok() || ResolveImu(handle).Ok() || ResolvePms(handle).Ok() ||
-           ResolveGlove(handle).Ok();
+           ResolveGlove(handle).Ok() || ResolveDevice(handle).Ok();
 }
 bool RuntimeStore::IsHandleDescendant(std::uint32_t source, std::uint32_t target) const {
     if (source == target)
@@ -1144,6 +1189,13 @@ bool RuntimeStore::IsHandleDescendant(std::uint32_t source, std::uint32_t target
     }
     if (auto it = gloves_.find(source); it != gloves_.end())
         adapter = it->second.adapter_handle;
+    for (const auto& [handle, entry] : buses_) {
+        if (entry.device_handles.count(source) != 0) {
+            adapter = entry.adapter_handle;
+            bus = handle;
+            break;
+        }
+    }
     if (adapter == target)
         return true;
     auto target_bus = buses_.find(target);

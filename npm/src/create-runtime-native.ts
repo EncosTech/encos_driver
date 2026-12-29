@@ -9,7 +9,7 @@ import { Runtime } from './runtime.js'
 
 /** 平台包 native/encosdriver.node 的导出面。 */
 export interface NativeAddon {
-  createRuntime(pluginPath: string): NativeContext
+  createRuntime(pluginPath: string, includeSystemDevicePlugins?: boolean): NativeContext
 }
 
 export interface NativeRuntimeOptions {
@@ -39,7 +39,10 @@ export async function createEncosRuntime(options: NativeRuntimeOptions = {}): Pr
   const packageRoot = options.packageRoot ?? resolve(dirname(fileURLToPath(import.meta.url)), '..')
   const addonPath = resolve(packageRoot, 'native/encosdriver.node')
   const addon = (options.loadAddon ?? defaultLoadAddon)(addonPath)
-  const context = addon.createRuntime(options.pluginPath ?? resolve(packageRoot, 'runtime/lib/encosPlugins'))
+  const context = addon.createRuntime(
+    options.pluginPath ?? resolve(packageRoot, 'runtime/lib/encosPlugins'),
+    options.pluginPath === undefined,
+  )
   return new Runtime(createNativeBackend(context), {
     resolveUrl: input => new URL(input),
     fetch: input => globalThis.fetch(input),

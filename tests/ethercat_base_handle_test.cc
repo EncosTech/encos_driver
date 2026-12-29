@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <gtest/gtest.h>
+#include <optional>
 #include <vector>
 
 #include "platform/log.h"
@@ -16,28 +17,31 @@ TEST(EthercatLoopPeriodTests, SoemAdapterDefaultsToOneKilohertz) {
     EXPECT_EQ(EthercatHandle::kDefaultLoopPeriod, std::chrono::microseconds(1000));
 }
 
+constexpr ethercat::PdoSlots kEightSlots{8, 8, 8, 8, 8, 8, 8, 8};
+
+uint32_t ReadWireId(const EthercatOutputBuffer& packet, std::size_t slot) {
+    const auto* bytes = packet.data() + slot * sizeof(EthercatCanSlot);
+    return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+           (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+}
+
 class TestEthercatBaseHandle : public EthercatBaseHandle {
 public:
     using Frame = OutputFrame;
 
     TestEthercatBaseHandle() : EthercatBaseHandle(encos::CreateLogger("ethercat_base_test")) {}
 
-    void ConfigureCanFd8Bus() {
-        SlaveConfig config;
-        config.format = SlaveFormat::CanFd8Bus;
-        config.bus_count = 8;
-        config.motors_per_bus = 8;
-        config.message_size = sizeof(EthercatCanFdMsg8);
-        slave_configs_ = {config};
+    void ConfigureMixed2Can() {
+        slave_configs_ = {ClassifyOutputPdoSize(84, 84), ClassifyOutputPdoSize(83, 83),
+                          ClassifyOutputPdoSize(86, 86)};
     }
 
-    void ConfigureCanFd8Bus10Slots() {
-        SlaveConfig config;
-        config.format = SlaveFormat::CanFd8Bus10Slots;
-        config.bus_count = 8;
-        config.motors_per_bus = 10;
-        config.message_size = sizeof(EthercatCanFdMsg8x10);
-        slave_configs_ = {config};
+    void ConfigureLegacyGateway() {
+        ReplaceSlaveConfigs({GatewayConfig(ethercat::MakePdoLayout(kEightSlots, true))});
+    }
+
+    void ConfigureDefaultGateway() {
+        ReplaceSlaveConfigs({GatewayConfig(ethercat::DefaultPdoLayout())});
     }
 
     void ConfigureCanFd3Bus() {
@@ -80,20 +84,21 @@ public:
         return GetBusSizes();
     }
 
-    bool OutputPdoSizeIsSupported(std::size_t output_pdo_size) {
-        return HasSupportedPdo(ClassifyOutputPdoSize(output_pdo_size));
+    bool OutputPdoSizeIsSupported(std::size_t output_pdo_size,
+                                  std::optional<std::size_t> input_pdo_size = std::nullopt) {
+        return HasSupportedPdo(ClassifyOutputPdoSize(output_pdo_size, input_pdo_size));
     }
 
     void Queue(const encos::MotorMessage& message) {
-        QueueMessage(message);
+        QueueMessage(message, TrafficGeneration());
     }
 
     void Queue(const encos::MotorMessages& messages) {
-        QueueMessages(messages);
+        QueueMessages(messages, TrafficGeneration());
     }
 
     void QueueSynchronized(const encos::MotorMessages& messages) {
-        QueueSynchronizedMessages(messages);
+        QueueSynchronizedMessages(messages, TrafficGeneration());
     }
 
     bool NextFrame(Frame& frame) {
@@ -105,7 +110,7 @@ public:
     }
 
     encos::MotorMessages Decode(const std::vector<const uint8_t*>& inputs) {
-        return DecodeInputs(inputs, 1, std::chrono::milliseconds(1));
+        return DecodeInputs(inputs, slave_configs_.size(), std::chrono::milliseconds(1));
     }
 };
 
@@ -125,12 +130,38 @@ encos::MotorMessage MakeMessage(int bus_idx, uint32_t id, uint8_t marker) {
 TEST(EthercatBaseHandleTests, OutputPdoClassificationRequiresAnExactSupportedSize) {
     TestEthercatBaseHandle handle;
 
-    EXPECT_EQ(handle.ConfigureByOutputPdoSizes(
-                  {sizeof(EthercatClassicCanMsg2), 87, 0, sizeof(EthercatCanFdMsg8x10)}),
-              (std::vector<int>{2, 0, 0, 8}));
+    EXPECT_EQ(handle.ConfigureByOutputPdoSizes({sizeof(EthercatClassicCanMsg2), 87, 0, 896, 1120}),
+              (std::vector<int>{2, 0, 0, 0, 0}));
     EXPECT_TRUE(handle.OutputPdoSizeIsSupported(sizeof(EthercatClassicCanMsg2)));
     EXPECT_FALSE(handle.OutputPdoSizeIsSupported(87));
     EXPECT_FALSE(handle.OutputPdoSizeIsSupported(0));
+    EXPECT_FALSE(handle.OutputPdoSizeIsSupported(896));
+    EXPECT_FALSE(handle.OutputPdoSizeIsSupported(896, 896));
+    EXPECT_FALSE(handle.OutputPdoSizeIsSupported(1120));
+    EXPECT_FALSE(handle.OutputPdoSizeIsSupported(1120, 1120));
+}
+
+TEST(EthercatBaseHandleTests, Mixed2CanLayoutsPreserveSlavePositionsAndHeaders) {
+    TestEthercatBaseHandle handle;
+    handle.ConfigureMixed2Can();
+    ASSERT_EQ(handle.GetBusSizes(), (std::vector<int>{2, 0, 2}));
+    constexpr int legacy_bus = (2 << 16) | 1;
+    handle.Queue({MakeMessage(0, 0x123, 0x11), MakeMessage(legacy_bus, 0x456, 0x22)});
+    TestEthercatBaseHandle::Frame frame;
+    ASSERT_TRUE(handle.NextFrame(frame));
+    ASSERT_EQ(frame.size(), 3U);
+    ASSERT_EQ(frame[0].size(), 84U);
+    EXPECT_EQ(frame[0].data()[0], 0x23);
+    EXPECT_TRUE(frame[1].empty());
+    ASSERT_EQ(frame[2].size(), 86U);
+    EXPECT_EQ(frame[2].data()[0], 1);
+    EXPECT_EQ(frame[2].data()[44], 0x56);
+    const auto received = handle.Decode({frame[0].data(), nullptr, frame[2].data()});
+    ASSERT_EQ(received.size(), 2U);
+    EXPECT_EQ(received[0].bus_idx, 0);
+    EXPECT_EQ(received[0].data.id, 0x123U);
+    EXPECT_EQ(received[1].bus_idx, legacy_bus);
+    EXPECT_EQ(received[1].data.id, 0x456U);
 }
 
 TEST(EthercatBaseHandleTests, GloveSlotsInsertMessagesIntoTheirFingerBusPartition) {
@@ -187,9 +218,10 @@ TEST(EthercatBaseHandleTests, GloveSlotsDecodeAllWireSlotsPerFingerBus) {
     EXPECT_EQ(decoded.back().data.id, 0x9031u);
 }
 
-TEST(EthercatBaseHandleTests, CanFd8BusPacksEightSlotsPerBusAndSplitsOverflow) {
+TEST(EthercatBaseHandleTests, LegacyGatewayPacksEightSlotsPerBusAndSplitsOverflow) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus();
+    handle.ConfigureLegacyGateway();
+    EXPECT_EQ(handle.GetBusIndices(), (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
 
     encos::MotorMessages messages;
     for (uint8_t i = 0; i < 9; ++i) {
@@ -200,21 +232,19 @@ TEST(EthercatBaseHandleTests, CanFd8BusPacksEightSlotsPerBusAndSplitsOverflow) {
 
     ASSERT_EQ(frames.size(), 2);
     ASSERT_EQ(frames[0].size(), 1);
-    ASSERT_EQ(frames[0][0].size(), sizeof(EthercatCanFdMsg8));
-    EthercatCanFdMsg8 first{};
-    EthercatCanFdMsg8 second{};
-    std::memcpy(&first, frames[0][0].data(), sizeof(first));
-    std::memcpy(&second, frames[1][0].data(), sizeof(second));
-
-    EXPECT_EQ(first.motor[56].id, 0x120u);
-    EXPECT_EQ(first.motor[63].id, 0x127u);
-    EXPECT_EQ(second.motor[56].id, 0x128u);
-    EXPECT_EQ(second.motor[57].len, 0);
+    ASSERT_EQ(frames[1].size(), 1);
+    ASSERT_EQ(frames[0][0].size(), 896U);
+    ASSERT_EQ(frames[1][0].size(), 896U);
+    for (std::size_t slot = 0; slot < 8; ++slot) {
+        EXPECT_EQ(ReadWireId(frames[0][0], 56 + slot), 0x120U + slot);
+    }
+    EXPECT_EQ(ReadWireId(frames[1][0], 56), 0x128U);
+    EXPECT_EQ(frames[1][0].data()[57 * 14 + 5], 0);
 }
 
-TEST(EthercatBaseHandleTests, CanFd8Bus10SlotsPacksTenSlotsPerBusAndSplitsOverflow) {
+TEST(EthercatBaseHandleTests, DefaultGatewayPacksTenSlotsPerBusAndSplitsOverflow) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus10Slots();
+    handle.ConfigureDefaultGateway();
 
     encos::MotorMessages messages;
     for (uint8_t i = 0; i < 11; ++i) {
@@ -225,31 +255,32 @@ TEST(EthercatBaseHandleTests, CanFd8Bus10SlotsPacksTenSlotsPerBusAndSplitsOverfl
 
     ASSERT_EQ(frames.size(), 2);
     ASSERT_EQ(frames[0].size(), 1);
-    ASSERT_EQ(frames[0][0].size(), sizeof(EthercatCanFdMsg8x10));
-    EthercatCanFdMsg8x10 first{};
-    EthercatCanFdMsg8x10 second{};
-    std::memcpy(&first, frames[0][0].data(), sizeof(first));
-    std::memcpy(&second, frames[1][0].data(), sizeof(second));
-
-    EXPECT_EQ(first.motor[70].id, 0x220u);
-    EXPECT_EQ(first.motor[79].id, 0x229u);
-    EXPECT_EQ(second.motor[70].id, 0x22Au);
-    EXPECT_EQ(second.motor[71].len, 0);
+    ASSERT_EQ(frames[1].size(), 1);
+    ASSERT_EQ(frames[0][0].size(), 1120U);
+    ASSERT_EQ(frames[1][0].size(), 1120U);
+    const auto* first = frames[0][0].data();
+    const auto* second = frames[1][0].data();
+    EXPECT_EQ(first[70 * 14], 0x20);
+    EXPECT_EQ(first[70 * 14 + 1], 0x02);
+    EXPECT_EQ(first[79 * 14], 0x29);
+    EXPECT_EQ(first[79 * 14 + 1], 0x02);
+    EXPECT_EQ(second[70 * 14], 0x2A);
+    EXPECT_EQ(second[70 * 14 + 1], 0x02);
+    EXPECT_EQ(second[71 * 14 + 5], 0);
 }
 
-TEST(EthercatBaseHandleTests, CanFd8Bus10SlotsDecodesEightiethSlot) {
+TEST(EthercatBaseHandleTests, DefaultGatewayDecodesEightiethSlot) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus10Slots();
+    handle.ConfigureDefaultGateway();
 
-    EthercatCanFdMsg8x10 packet{};
-    packet.motor[79].id = 0x521;
-    packet.motor[79].frame_flags = encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask;
-    packet.motor[79].len = 2;
-    packet.motor[79].data[0] = 0x56;
-    packet.motor[79].data[1] = 0x78;
-
-    std::vector<uint8_t> raw(sizeof(packet));
-    std::memcpy(raw.data(), &packet, sizeof(packet));
+    std::vector<uint8_t> raw(1120);
+    auto* last = raw.data() + 79 * 14;
+    last[0] = 0x21;
+    last[1] = 0x05;
+    last[4] = encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask;
+    last[5] = 2;
+    last[6] = 0x56;
+    last[7] = 0x78;
     const auto decoded = handle.Decode({raw.data()});
 
     ASSERT_EQ(decoded.size(), 1);
@@ -358,7 +389,7 @@ TEST(EthercatBaseHandleTests, RejectsEmptyOrOversizedMappedResult) {
 
 TEST(EthercatBaseHandleTests, PackPropagatesFrameFlagsToEthercatSlots) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus();
+    handle.ConfigureLegacyGateway();
 
     auto message = MakeMessage(0, 0x321, 0x44);
     message.data.frame_flags = encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask;
@@ -367,13 +398,13 @@ TEST(EthercatBaseHandleTests, PackPropagatesFrameFlagsToEthercatSlots) {
 
     ASSERT_EQ(frames.size(), 1);
     ASSERT_EQ(frames[0].size(), 1);
-    const auto* packet = reinterpret_cast<const EthercatCanFdMsg8*>(frames[0][0].data());
-    EXPECT_EQ(packet->motor[0].frame_flags, encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask);
+    ASSERT_EQ(frames[0][0].size(), 896U);
+    EXPECT_EQ(frames[0][0].data()[4], encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask);
 }
 
 TEST(EthercatBaseHandleTests, PrepareNextFrameAggregatesQueuedSingleMessagesIntoOneFrame) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus();
+    handle.ConfigureLegacyGateway();
 
     for (uint8_t i = 0; i < 8; ++i) {
         handle.Queue(MakeMessage(0, static_cast<uint32_t>(0x520 + i), i));
@@ -384,9 +415,9 @@ TEST(EthercatBaseHandleTests, PrepareNextFrameAggregatesQueuedSingleMessagesInto
     ASSERT_EQ(frame.size(), 1);
     ASSERT_FALSE(frame[0].empty());
 
-    const auto* packet = reinterpret_cast<const EthercatCanFdMsg8*>(frame[0].data());
+    ASSERT_EQ(frame[0].size(), 896U);
     for (std::size_t slot = 0; slot < 8; ++slot) {
-        EXPECT_EQ(packet->motor[slot].id, static_cast<uint32_t>(0x520 + slot));
+        EXPECT_EQ(ReadWireId(frame[0], slot), static_cast<uint32_t>(0x520 + slot));
     }
 
     EXPECT_FALSE(handle.NextFrame(frame));
@@ -587,21 +618,18 @@ TEST(EthercatBaseHandleTests, ClassicCanScanBurstKeepsOnlyNewestFrameUnderHighBa
     EXPECT_FALSE(handle.NextFrame(frame));
 }
 
-TEST(EthercatBaseHandleTests, CanFd8BusDecodeSkipsZeroLengthBlocksAndKeepsDuplicates) {
+TEST(EthercatBaseHandleTests, LegacyGatewaySkipsEmptySlotsAndKeepsZeroIdAndDuplicates) {
     TestEthercatBaseHandle handle;
-    handle.ConfigureCanFd8Bus();
+    handle.ConfigureLegacyGateway();
 
-    EthercatCanFdMsg8 packet{};
-    packet.motor[0].id = 0;
-    packet.motor[0].len = 1;
-    packet.motor[1].id = 0x321;
-    packet.motor[1].frame_flags = encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask;
-    packet.motor[1].len = 2;
-    packet.motor[1].data[0] = 0x12;
-    packet.motor[1].data[1] = 0x34;
-
-    std::vector<uint8_t> raw(sizeof(packet));
-    std::memcpy(raw.data(), &packet, sizeof(packet));
+    std::vector<uint8_t> raw(896);
+    raw[5] = 1;
+    raw[14] = 0x21;
+    raw[14 + 1] = 0x03;
+    raw[14 + 4] = encos::kCanFrameFlagEff | encos::kCanFrameFlagFdMask;
+    raw[14 + 5] = 2;
+    raw[14 + 6] = 0x12;
+    raw[14 + 7] = 0x34;
     std::vector<const uint8_t*> inputs{raw.data()};
 
     auto decoded = handle.Decode(inputs);
@@ -617,8 +645,7 @@ TEST(EthercatBaseHandleTests, CanFd8BusDecodeSkipsZeroLengthBlocksAndKeepsDuplic
     EXPECT_EQ(decoded[0].data.id, 0u);
     EXPECT_EQ(decoded[1].data.id, 0x321u);
 
-    packet.motor[1].data[1] = 0x35;
-    std::memcpy(raw.data(), &packet, sizeof(packet));
+    raw[14 + 7] = 0x35;
     decoded = handle.Decode(inputs);
     ASSERT_EQ(decoded.size(), 2);
     EXPECT_EQ(decoded[1].data.data[1], 0x35);

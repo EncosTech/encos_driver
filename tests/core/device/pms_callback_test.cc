@@ -22,6 +22,31 @@ MotorMessage MakePmsFrame(uint32_t id) {
     return message;
 }
 
+TEST_F(MotorTestFixture, PmsStatusTimeoutRequiresThreeFreshFrames) {
+    using namespace std::chrono_literals;
+    auto* pms = bus->GetPms();
+    ASSERT_NE(pms, nullptr);
+    EXPECT_EQ(pms->GetStatusTimeout(), 2s);
+    pms->SetStatusTimeout(0ms);
+    EXPECT_FALSE(pms->GetStatus());
+    int callbacks = 0;
+    pms->SetOnStatus([&](const PmsStatus&) {
+        ++callbacks;
+    });
+    adapter->InjectMessage(MakePmsFrame(0x18F0FFF2));
+    DeviceStatusTestAccess::AgePmsBase(pms, 500ms);
+    pms->SetStatusTimeout(100ms);
+    adapter->InjectMessage(MakePmsFrame(0x18F1FFF2));
+    adapter->InjectMessage(MakePmsFrame(0x18F2FFF2));
+    EXPECT_FALSE(pms->GetStatus());
+    EXPECT_EQ(callbacks, 0);
+    pms->SetStatusTimeout(2s);
+    EXPECT_FALSE(pms->GetStatus());
+    adapter->InjectMessage(MakePmsFrame(0x18F0FFF2));
+    EXPECT_TRUE(pms->GetStatus());
+    EXPECT_EQ(callbacks, 1);
+}
+
 TEST_F(MotorTestFixture, PmsCallbackCoalescesFramesOnReceiveThread) {
     auto* pms = bus->GetPms();
     ASSERT_NE(pms, nullptr);

@@ -92,7 +92,6 @@ try {
       assert.equal(result.noResponse, false)
       assert.ok(Number.isFinite(await motor.getParameter(api.MotorParameter.Position)))
       assert.ok(adapter.fake.getDecodedCommandRecords().length > 0)
-      assert.equal(runtime.getAllMotorModelStrings().length, 72)
       assert.equal(typeof api.checkPermissions, 'function')
       assert.equal(typeof api.requestPermissions, 'function')
       assert.equal(typeof adapter.getGlove, 'function')

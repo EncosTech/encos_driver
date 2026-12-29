@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -34,7 +35,10 @@ struct Glove::Impl {
     std::array<GloveCalibrator*, kFingerCount> calibrators{};
     std::array<Bus*, kFingerCount> buses{};
 
-    platform::Mutex status_mutex_;
+    void ExpireStatusLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::milliseconds state_timeout{0};
+    std::array<std::chrono::steady_clock::time_point, kEncoderCount> last_updates{};
+    platform::Mutex status_mutex;
     GloveStatus status_{};
     std::array<bool, kEncoderCount> updated_in_cycle_{};
     std::function<void(const GloveStatus&)> on_status_;

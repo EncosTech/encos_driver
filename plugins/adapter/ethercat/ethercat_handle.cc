@@ -11,9 +11,105 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "platform/delay.h"
+#include "utils/scope_exit.h"
 #include "utils/tracy.h"
+
+namespace encos::ethercat {
+namespace {
+constexpr std::uint8_t kFragment = 0x10;
+
+int Index(const EthercatCanSlot& slot) {
+    return slot.frame_flags >> 5;
+}
+
+int FragmentCount(const EthercatCanSlot& slot) {
+    return (slot.len + 7) / 8;
+}
+
+bool IsContinuation(const EthercatCanSlot& slot) {
+    return slot.len && (slot.frame_flags & kFragment) && Index(slot) != 0;
+}
+
+bool SameGroup(const EthercatCanSlot& lhs, const EthercatCanSlot& rhs) {
+    return lhs.id == rhs.id && lhs.len == rhs.len &&
+           SanitizeCanFrameFlags(lhs.frame_flags) == SanitizeCanFrameFlags(rhs.frame_flags);
+}
+
+bool Completes(const EthercatCanSlot& previous, const EthercatCanSlot* first,
+               const EthercatCanSlot* end) {
+    auto next = Index(previous) + 1;
+    for (auto* slot = first; slot != end; ++slot, ++next) {
+        if (!SameGroup(previous, *slot) || Index(*slot) != next) {
+            return false;
+        }
+    }
+    return next == FragmentCount(previous);
+}
+
+}  // namespace
+
+std::size_t TxFragmentWindow::Filter(EthercatOutputFrame& frame, TimePoint node, TimePoint now,
+                                     Clock::duration period) const {
+    const bool adjacent =
+        previous_node_ && node - *previous_node_ == period && now - previous_send_ < 2 * period;
+    std::size_t removed = 0;
+    for (const auto& channel : channels_) {
+        if (!channel.HasBuffer(frame)) {
+            continue;
+        }
+        auto* first =
+            reinterpret_cast<EthercatCanSlot*>(frame[channel.slave].data()) + channel.first_slot;
+        if (!IsContinuation(*first)) {
+            continue;
+        }
+        auto* end = first + channel.count;
+        auto* next_group = std::find_if_not(first, end, IsContinuation);
+        if (adjacent && Completes(channel.previous, first, next_group)) {
+            continue;
+        }
+        const auto count = next_group - first;
+        std::copy(next_group, end, first);
+        std::fill(end - count, end, EthercatCanSlot{});
+        removed += static_cast<std::size_t>(count);
+    }
+    return removed;
+}
+
+void TxFragmentWindow::Sent(const EthercatOutputFrame& frame, TimePoint node, TimePoint actual) {
+    previous_node_ = node;
+    previous_send_ = actual;
+    for (auto& channel : channels_) {
+        channel.previous = {};
+        if (!channel.HasBuffer(frame)) {
+            continue;
+        }
+        const auto* first = reinterpret_cast<const EthercatCanSlot*>(frame[channel.slave].data()) +
+                            channel.first_slot;
+        const auto* end = first + channel.count;
+        while (end != first && end[-1].len == 0) {
+            --end;
+        }
+        if (end == first) {
+            continue;
+        }
+        const auto& last = end[-1];
+        const auto index = Index(last);
+        if ((last.frame_flags & kFragment) == 0 || index + 1 >= FragmentCount(last) ||
+            end - first <= index) {
+            continue;
+        }
+        // 上一帧开始的组不能再延续到第三拍。当前组的首片必须也在本帧。
+        const auto& head = end[-1 - index];
+        if (Index(head) == 0 && (head.frame_flags & kFragment) && SameGroup(head, last)) {
+            channel.previous = last;
+        }
+    }
+}
+
+}  // namespace encos::ethercat
 
 namespace {
 constexpr int kWkcErrorPeriod = 100;
@@ -23,6 +119,10 @@ constexpr uint16 kWatchdogDividerRegister = 0x0400;
 constexpr uint16 kWatchdogTimeRegister = 0x0420;
 constexpr uint8 kSmWatchdogTrigger = 0x40;
 constexpr auto kShutdownTimeout = std::chrono::milliseconds(500);
+constexpr auto kOperationalTimeout = std::chrono::milliseconds(2050);
+constexpr auto kStateInterval = std::chrono::milliseconds(50);
+constexpr auto kRetryDiscovery = std::chrono::milliseconds(500);
+thread_local const EthercatHandle* current_loop = nullptr;
 std::string HexWord(uint16 value) {
     char text[8];
     std::snprintf(text, sizeof(text), "0x%04x", static_cast<unsigned>(value));
@@ -35,6 +135,7 @@ EthercatHandle::EthercatHandle(std::string ifname, LoggerPtr logger, AdapterExte
       ifname_(std::move(ifname)),
       extend_(std::move(extend)) {
     cycle_period_ = encos::ethercat::ExtractCyclePeriod(extend_);
+    pdo_requests_ = encos::ethercat::ExtractPdoRequests(extend_);
     try {
         ParseWatchdogOptions();
         if (!Initialize()) {
@@ -59,48 +160,38 @@ bool EthercatHandle::Initialize() {
     }
     context_closed_.store(false);
 
-    if (ecx_config_init(&ctx_) <= 0) {
-        logger_->error("No slaves found on {}.", ifname_);
-        CloseContext();
+    return ConfigureNetwork();
+}
+
+void EthercatHandle::ReleaseMailboxQueues() {
+    // SOEM 在每次 config_init 中重新分配组邮箱锁，close 只释放共享池的锁。
+    for (auto& group : ctx_.grouplist) {
+        auto& mutex = group.mbxtxqueue.mbxmutex;
+        if (mutex) {
+            osal_mutex_destroy(mutex);
+            mutex = nullptr;
+        }
+    }
+}
+
+bool EthercatHandle::ConfigureNetwork() {
+    ctx_.manualstatechange = 0;
+    ReleaseMailboxQueues();
+    if (io_.config_init(&ctx_) <= 0 || ctx_.slavecount < 1 || ctx_.slavecount >= EC_MAXSLAVE) {
+        logger_->error("No valid slave topology on {}.", ifname_);
         return false;
     }
-
-    logger_->info("{} slaves found and configured.", ctx_.slavecount);
-    if (ctx_.slavecount < 1) {
-        logger_->error("No active slaves after configuration.");
-        CloseContext();
-        return false;
-    }
-
-    const auto io_map_capacity = ComputeEthercatIoMapUpperBound(ctx_, logger_);
-    if (!io_map_capacity.has_value()) {
-        CloseContext();
-        return false;
-    }
-    io_map_.assign(*io_map_capacity, 0);
-
-    for (int slave_idx = 1; slave_idx <= ctx_.slavecount; ++slave_idx) {
-        ctx_.slavelist[slave_idx].CoEdetails &= ~ECT_COEDET_SDOCA;
-    }
-
     ctx_.manualstatechange = 1;
-    const int mapped_bytes = ecx_config_map_group(&ctx_, io_map_.data(), 0);
-    if (!IsEthercatMappedSizeValid(mapped_bytes, io_map_.size())) {
-        logger_->error("SOEM mapped {} bytes into a {} byte I/O map.", mapped_bytes,
-                       io_map_.size());
-        CloseContext();
-        return false;
-    }
-    ecx_configdc(&ctx_);
+    MapProcessData();
+    io_.config_dc(&ctx_);
+    ethercat::ValidateProcessDataGroup(ctx_.grouplist[0]);
 
     if (!ConfigureWatchdogs()) {
-        CloseContext();
         return false;
     }
     ctx_.slavelist[0].state = EC_STATE_SAFE_OP;
     if (io_.write_state(&ctx_, 0) != ctx_.slavecount) {
         logger_->error("Failed to request SAFE_OP for all slaves.");
-        CloseContext();
         return false;
     }
     for (int slave = 1; slave <= ctx_.slavecount; ++slave) {
@@ -110,46 +201,23 @@ bool EthercatHandle::Initialize() {
             logger_->error("Slave {} failed to reach SAFE_OP: state={}, AL={}", slave,
                            HexWord(ctx_.slavelist[slave].state),
                            HexWord(ctx_.slavelist[slave].ALstatuscode));
-            CloseContext();
             return false;
         }
     }
     ENCOS_LOG_DEBUG(logger_, "Mapped slaves and waiting for SAFE_OP.");
 
-    slave_configs_.clear();
-    slave_configs_.resize(static_cast<std::size_t>(ctx_.slavecount));
-    for (int slave_idx = 1; slave_idx <= ctx_.slavecount; ++slave_idx) {
-        auto& config = slave_configs_[static_cast<std::size_t>(slave_idx - 1)];
-        const auto obytes = static_cast<std::size_t>(ctx_.slavelist[slave_idx].Obytes);
-        const auto ibytes = static_cast<std::size_t>(ctx_.slavelist[slave_idx].Ibytes);
-        config = ClassifyOutputPdoSize(obytes, ibytes);
-        if (HasSupportedPdo(config)) {
-            ENCOS_LOG_DEBUG(logger_, "Slave {} configured with {} Buses from {} output bytes.",
-                            slave_idx, config.bus_count, obytes);
-        } else {
-            logger_->warn("Slave {} has unsupported PDO sizes: {} output, {} input bytes",
-                          slave_idx, obytes, ibytes);
-        }
-    }
-
-    expected_wkc_.store((ctx_.grouplist[0].outputsWKC * 2) + ctx_.grouplist[0].inputsWKC);
     ENCOS_LOG_DEBUG(logger_, "Expected WKC {}.", expected_wkc_.load());
 
     /* CAN 位时序在 SAFE_OP 下发：邮箱已可用，输出过程数据尚未开始，因此改时序不会
        打断任何一侧的通信。 */
-    if (!ApplyChannelTimings()) {
-        CloseContext();
-        return false;
-    }
-
-    return TransitionToOperational();
+    return ApplyChannelTimings();
 }
 
 bool EthercatHandle::WriteSdo(int slave, std::uint16_t index, std::uint8_t subindex,
                               std::uint32_t value, std::uint8_t size) {
     const int result = io_.sdo_write(&ctx_, static_cast<uint16_t>(slave), index, subindex, FALSE,
                                      static_cast<int>(size), &value, EC_TIMEOUTRXM);
-    if (result == 0) {
+    if (result <= 0) {
         /* Logger::Format 只替换裸 {}，不支持格式说明符，且 uint8_t 会按字符输出；
            因此把对象索引预格式化成十六进制文本，并把子索引提升为无符号整数。 */
         char index_text[8];
@@ -166,7 +234,7 @@ bool EthercatHandle::ReadSdoU32(int slave, std::uint16_t index, std::uint8_t sub
     int size = static_cast<int>(sizeof(*out));
     *out = 0;
     if (io_.sdo_read(&ctx_, static_cast<uint16_t>(slave), index, subindex, FALSE, &size, out,
-                     EC_TIMEOUTRXM) == 0) {
+                     EC_TIMEOUTRXM) <= 0) {
         return false;
     }
     return size == static_cast<int>(sizeof(*out));
@@ -223,17 +291,14 @@ bool EthercatHandle::ApplyBusTiming(int slave, unsigned channel,
 }
 
 bool EthercatHandle::ReconfigureBuses(const AdapterExtend& extend) {
-    if (!running_.load() || ctx_.slavecount <= 0) {
+    if (current_loop == this) {
+        throw std::runtime_error("Cannot update EtherCAT bus timing from its own PDO thread");
+    }
+    if (!running_.load() || (has_gateways_ && !Ok())) {
         throw std::runtime_error("Ethercat adapter is no longer running; bus timing not updated");
     }
     for (const auto& bus : extend.DeclaredBuses()) {
-        if (bus.first < 0 || bus.first >= ctx_.slavecount) {
-            throw std::runtime_error("Ethercat adapter has no slave '" + std::to_string(bus.first) +
-                                     "'");
-        }
-        if (bus.second < 0 || static_cast<std::size_t>(bus.first) >= slave_configs_.size() ||
-            static_cast<std::size_t>(bus.second) >= slave_configs_[bus.first].bus_count ||
-            bus.second >= static_cast<int>(encos::ethercat::kGatewayChannelCount)) {
+        if (!HasBus(bus.first, bus.second)) {
             throw std::runtime_error("Ethercat slave " + std::to_string(bus.first) +
                                      " has no CAN channel '" + std::to_string(bus.second) + "'");
         }
@@ -258,19 +323,22 @@ bool EthercatHandle::ReconfigureBuses(const AdapterExtend& extend) {
 }
 
 void EthercatHandle::ServicePendingReconfigure() {
-    ReconfigureRequest request;
+    std::optional<ReconfigureRequest> request;
     {
-        std::lock_guard<std::mutex> lock(reconfigure_mutex_);
-        if (pending_reconfigure_.empty()) {
+        std::unique_lock<std::mutex> lock(reconfigure_mutex_, std::try_to_lock);
+        if (!lock || pending_reconfigure_.empty()) {
             return;
         }
-        request = std::move(pending_reconfigure_.front());
+        request.emplace(std::move(pending_reconfigure_.front()));
         pending_reconfigure_.pop_front();
     }
 
     try {
-        for (const auto& bus : request.extend.DeclaredBuses()) {
-            const auto* override_json = request.extend.BusOverride(bus.first, bus.second);
+        for (const auto& bus : request->extend.DeclaredBuses()) {
+            if (has_gateways_ && (!Ok() || !HasBus(bus.first, bus.second))) {
+                throw std::runtime_error("EtherCAT channel unavailable after reconnect");
+            }
+            const auto* override_json = request->extend.BusOverride(bus.first, bus.second);
             if (override_json == nullptr) {
                 continue;
             }
@@ -278,9 +346,9 @@ void EthercatHandle::ServicePendingReconfigure() {
                 throw std::runtime_error("CAN timing update was rejected by the slave");
             }
         }
-        request.completion.set_value();
+        request->completion.set_value();
     } catch (...) {
-        request.completion.set_exception(std::current_exception());
+        request->completion.set_exception(std::current_exception());
     }
 }
 
@@ -300,9 +368,7 @@ bool EthercatHandle::ApplyChannelTimings() {
                            ctx_.slavecount);
             return false;
         }
-        if (bus.second < 0 || static_cast<std::size_t>(bus.first) >= slave_configs_.size() ||
-            static_cast<std::size_t>(bus.second) >= slave_configs_[bus.first].bus_count ||
-            bus.second >= static_cast<int>(encos::ethercat::kGatewayChannelCount)) {
+        if (!HasBus(bus.first, bus.second)) {
             logger_->error("Ethercat slave {} has no CAN channel '{}'", bus.first, bus.second);
             return false;
         }
@@ -318,7 +384,7 @@ bool EthercatHandle::ApplyChannelTimings() {
         const int slave = idx + 1; /* SOEM 从站索引从 1 起 */
         const auto& plan = plans[idx];
         for (unsigned channel = 0; channel < plan.size(); ++channel) {
-            if (!plan[channel].has_value()) {
+            if (!plan[channel].has_value() || !HasBus(idx, static_cast<int>(channel))) {
                 continue;
             }
             const auto& timing = *plan[channel];
@@ -350,22 +416,61 @@ bool EthercatHandle::ApplyChannelTimings() {
     return true;
 }
 
-bool EthercatHandle::TransitionToOperational() {
-    operational_requested_ = true;
-    ctx_.slavelist[0].state = EC_STATE_OPERATIONAL;
-    ecx_send_processdata(&ctx_);
-    ecx_receive_processdata(&ctx_, EC_TIMEOUTRET);
-    ecx_writestate(&ctx_, 0);
+int EthercatHandle::ExchangeProcessData() {
+    io_.send(&ctx_);
+    return io_.receive(&ctx_, EC_TIMEOUTRET);
+}
 
-    int retries = 40;
+bool EthercatHandle::ValidWkc() const {
+    const int expected = expected_wkc_.load();
+    // SOEM 的邮箱状态与输入 PDO 分帧时，实际 WKC 可以高于原生映射给出的下限。
+    return expected > 0 && wkc_.load() >= std::max(expected, confirmed_wkc_);
+}
+
+void EthercatHandle::StartOperational() {
+    const std::lock_guard<std::mutex> owner(owner_mutex_);
+    if (!TransitionToOperational()) {
+        throw std::runtime_error("EtherCAT startup failed to enter OP");
+    }
+}
+
+bool EthercatHandle::TransitionToOperational() {
+    if (!running_.load()) {
+        return false;
+    }
+    // 从第一次输出开始就需要刷新看门狗，不能在两次交换之间等待线程初始化。
+    last_output_ = {};
+    ctx_.slavelist[0].state = EC_STATE_OPERATIONAL;
+    ExchangeProcessData();
+    if (!running_.load()) {
+        return false;
+    }
+    operational_requested_ = true;
+    if (io_.write_state(&ctx_, 0) != ctx_.slavecount) {
+        return false;
+    }
+    const auto deadline = io_.now() + kOperationalTimeout;
     do {
-        ecx_send_processdata(&ctx_);
-        wkc_.store(ecx_receive_processdata(&ctx_, EC_TIMEOUTRET));
-        ecx_statecheck(&ctx_, 0, EC_STATE_OPERATIONAL, 50000);
-    } while (retries-- && (ctx_.slavelist[0].state != EC_STATE_OPERATIONAL));
+        if (!running_.load()) {
+            return false;
+        }
+        wkc_.store(ExchangeProcessData());
+        if (!running_.load()) {
+            return false;
+        }
+        // 保留整体等待窗口，缩短单次轮询，避免先进入 OP 的从站长时间收不到 PDO。
+        io_.state_check(&ctx_, 0, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
+    } while (ctx_.slavelist[0].state != EC_STATE_OPERATIONAL && io_.now() < deadline);
+
+    if (!running_.load()) {
+        return false;
+    }
 
     if (ctx_.slavelist[0].state == EC_STATE_OPERATIONAL) {
         ENCOS_LOG_DEBUG(logger_, "Operational state reached for all slaves.");
+        if (has_gateways_ && ValidWkc()) {
+            confirmed_wkc_ = wkc_.load();
+        }
         // 状态切换完成后仍需由运行循环确认一帧有效 PDO，避免上层初始化请求
         // 在启动瞬间进入尚未稳定的 SAFE_OP 链路。
         in_operational_.store(false);
@@ -374,7 +479,7 @@ bool EthercatHandle::TransitionToOperational() {
     }
 
     logger_->error("Not all slaves reached operational state.");
-    ecx_readstate(&ctx_);
+    io_.read_state(&ctx_);
     for (int i = 1; i <= ctx_.slavecount; ++i) {
         if (ctx_.slavelist[i].state != EC_STATE_OPERATIONAL) {
             logger_->error("Slave {} State=0x{:#x} StatusCode=0x{:#x} : {}", i,
@@ -386,10 +491,23 @@ bool EthercatHandle::TransitionToOperational() {
     return false;
 }
 
+void EthercatHandle::DiscardPreparedOutput() {
+    pending_output_.clear();
+    tx_fragments_.Reset();
+}
+
 void EthercatHandle::DegradedHandler() {
-    ResetInputFragments();
+    DiscardPreparedOutput();
+    const bool was_operational = in_operational_.exchange(false);
+    if (has_gateways_) {
+        last_output_ = {};
+        ResetTraffic();
+        FailPendingReconfigure("EtherCAT gateway disconnected");
+    } else {
+        ResetInputFragments();
+    }
     SetSendQueueWarningsSuppressed(true);
-    if (in_operational_.exchange(false)) {
+    if (was_operational) {
         logger_->warn(
             "EtherCAT link degraded; continuing PDO exchange and "
             "attempting recovery.");
@@ -450,6 +568,13 @@ bool EthercatHandle::ConfigureWatchdogs(int only_slave) {
         auto& info = ctx_.slavelist[slave];
         if (info.Obits == 0 && info.Obytes == 0) {
             continue;
+        }
+        if (cycle_period_ >= std::chrono::milliseconds(watchdog_timeout_ms_)) {
+            logger_->error(
+                "EtherCAT cycle_period_us={} must be shorter than "
+                "watchdog_timeout_ms={} for slave {} with PDO outputs",
+                cycle_period_.count(), watchdog_timeout_ms_, slave);
+            return false;
         }
         const auto read = [&](uint16 address, auto& value) {
             if (io_.read_register(&ctx_.port, info.configadr, address, sizeof(value), &value,
@@ -577,27 +702,97 @@ void EthercatHandle::CloseContext() {
         if (operational_requested_) {
             LeaveOperational();
         }
+        ReleaseMailboxQueues();
+        DiscardPreparedOutput();
         io_.close(&ctx_);
     }
 }
 
 void EthercatHandle::Stop() {
     RequestStop();
-    CloseContext();
+    if (current_loop != this) {
+        const std::lock_guard<std::mutex> owner(owner_mutex_);
+        CloseContext();
+    }
+}
+
+void EthercatHandle::RebuildNetwork() {
+    uint16 type = 0;
+    if (io_.broadcast_read(&ctx_.port, 0, ECT_REG_TYPE, sizeof(type), &type, EC_TIMEOUTRET3) !=
+        static_cast<int>(identities_.size())) {
+        return;
+    }
+    try {
+        operational_requested_ = false;
+        if (ConfigureNetwork() && TransitionToOperational() && running_.load() &&
+            GatewayStateConfirmed(io_.read_state(&ctx_))) {
+            remap_required_ = false;
+            wkc_error_count_ = 0;
+            logger_->info("EtherCAT gateway mappings rebuilt, waiting for valid WKC");
+        }
+    } catch (const std::exception& error) {
+        logger_->error("EtherCAT gateway recovery suspended: {}", error.what());
+    }
+    if (remap_required_ && operational_requested_) {
+        LeaveOperational();
+    }
+}
+
+bool EthercatHandle::GatewayStateConfirmed(int state_result) {
+    bool confirmed = state_result == EC_STATE_OPERATIONAL;
+    for (int slave = 1; slave <= ctx_.slavecount; ++slave) {
+        const auto& info = ctx_.slavelist[slave];
+        if (info.state != EC_STATE_OPERATIONAL) {
+            confirmed = false;
+            logger_->warn("EtherCAT slave {} left OP: state={}, AL={}", slave, HexWord(info.state),
+                          HexWord(info.ALstatuscode));
+        }
+    }
+    // ecx_readstate 的快速路径接受多于已知数量的响应站。重建或恢复时核实精确站数。
+    uint16 al = 0;
+    const int responders =
+        io_.broadcast_read(&ctx_.port, 0, ECT_REG_ALSTAT, sizeof(al), &al, EC_TIMEOUTRET);
+    if (responders != ctx_.slavecount || (etohs(al) & 0x1f) != EC_STATE_OPERATIONAL) {
+        confirmed = false;
+    }
+    if (!confirmed) {
+        logger_->warn("EtherCAT OP verification failed: AL={}, responders={}/{}",
+                      HexWord(etohs(al)), responders, ctx_.slavecount);
+    }
+    return confirmed;
 }
 
 void EthercatHandle::CheckState() {
     if (!running_.load()) {
         return;
     }
+    if (remap_required_) {
+        RebuildNetwork();
+        return;
+    }
     const int state_result = io_.read_state(&ctx_);
+    if (has_gateways_) {
+        if (!running_.load()) {
+            return;
+        }
+        const bool confirmed = GatewayStateConfirmed(state_result);
+        if (!confirmed || wkc_error_count_.load() >= kWkcErrorMax) {
+            DegradedHandler();
+            remap_required_ = true;
+            logger_->warn("EtherCAT will rediscover the complete PDO mapping in PRE-OP");
+        } else {
+            slaves_operational_ = true;
+            ctx_.grouplist[0].docheckstate = FALSE;
+        }
+        return;
+    }
     bool all_operational = state_result > EC_STATE_NONE && ctx_.slavecount > 0;
     if (!all_operational && in_operational_.load()) {
         DegradedHandler();
     }
     for (int slave = 1; slave <= ctx_.slavecount && running_.load(); ++slave) {
         auto& device = ctx_.slavelist[slave];
-        if (device.group != current_group_) {
+        if (device.group != 0) {
             continue;
         }
         if (device.state == EC_STATE_OPERATIONAL) {
@@ -636,7 +831,7 @@ void EthercatHandle::CheckState() {
     // 写入 OP 请求并不表示已进入 OP；必须等待下一次实际状态读取确认。
     const bool was_all_operational = slaves_operational_;
     slaves_operational_ = all_operational;
-    ctx_.grouplist[current_group_].docheckstate = !all_operational;
+    ctx_.grouplist[0].docheckstate = !all_operational;
     if (all_operational && !was_all_operational) {
         logger_->info("All slaves resumed OPERATIONAL.");
     }
@@ -653,6 +848,12 @@ void EthercatHandle::WriteOutputs(const OutputFrame& packets) {
         const std::size_t obytes = static_cast<std::size_t>(ctx_.slavelist[slave + 1].Obytes);
         if (slave < packets.size() && !packets[slave].empty()) {
             const auto& buffer = packets[slave];
+            if (slave < slave_configs_.size() && slave_configs_[slave].layout &&
+                buffer.size() != obytes) {
+                std::memset(dest, 0, obytes);
+                logger_->error("Discarded wrong-sized 8CAN output at slave {}", slave);
+                continue;
+            }
             const std::size_t bytes = std::min(buffer.size(), obytes);
             std::memcpy(dest, buffer.data(), bytes);
             if (bytes < obytes) {
@@ -671,8 +872,7 @@ MotorMessages EthercatHandle::ReadInputs(std::chrono::microseconds period) {
     inputs.reserve(count);
     for (std::size_t slave = 0; slave < count; ++slave) {
         const auto& device = ctx_.slavelist[slave + 1];
-        if (slave < slave_configs_.size() && UsesCanFdSlots(slave_configs_[slave].format) &&
-            device.Ibytes < slave_configs_[slave].message_size) {
+        if (slave < slave_configs_.size() && device.Ibytes < slave_configs_[slave].message_size) {
             inputs.push_back(nullptr);
         } else {
             inputs.push_back(reinterpret_cast<const uint8_t*>(device.inputs));
@@ -682,65 +882,153 @@ MotorMessages EthercatHandle::ReadInputs(std::chrono::microseconds period) {
 }
 
 void EthercatHandle::Send(const MotorMessage& message) {
-    if (!running_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!running_.load() || (has_gateways_ && !Ok())) {
         return;
     }
 
-    if (ctx_.slavecount <= 0) {
-        logger_->error("No slaves available for Send.");
-        return;
-    }
-
-    QueueMessage(message);
+    QueueMessage(message, generation);
 }
 
 void EthercatHandle::Send(const MotorMessages& messages) {
-    if (!running_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!running_.load() || (has_gateways_ && !Ok())) {
         return;
     }
 
-    if (ctx_.slavecount <= 0) {
-        logger_->error("No slaves available for Send.");
-        return;
-    }
-
-    QueueMessages(messages);
+    QueueMessages(messages, generation);
 }
 
 void EthercatHandle::SendSynchronized(const MotorMessages& messages) {
-    if (!running_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!running_.load() || (has_gateways_ && !Ok())) {
         return;
     }
 
-    if (ctx_.slavecount <= 0) {
-        logger_->error("No slaves available for synchronized Send.");
-        return;
-    }
-
-    QueueSynchronizedMessages(messages);
+    QueueSynchronizedMessages(messages, generation);
 }
 
-void EthercatHandle::ExchangeOnce(std::chrono::microseconds period) {
-    if (!running_.load()) {
+bool EthercatHandle::CheckOutputGap(TimePoint now) {
+    if (!last_output_ || now - *last_output_ < std::chrono::milliseconds(watchdog_timeout_ms_)) {
+        return false;
+    }
+    const auto* first = ctx_.slavelist + 1;
+    if (std::none_of(first, first + ctx_.slavecount, [](const ec_slavet& slave) {
+            return slave.Obytes || slave.Obits;
+        })) {
+        return false;
+    }
+    const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(now - *last_output_);
+    last_output_.reset();
+    DegradedHandler();
+    if (!has_gateways_) {
+        ResetTraffic();
+    }
+    WriteOutputs({});
+    logger_->warn(
+        "EtherCAT PDO output gap {} us reached watchdog budget {} ms; "
+        "discarded pending traffic, rechecking AL state and WKC",
+        gap.count(), watchdog_timeout_ms_);
+    return true;
+}
+
+bool EthercatHandle::PdoGrid::Due(TimePoint now, std::uint64_t& skipped) {
+    if (now < next) {
+        return false;
+    }
+    const auto past = (now - next) / period;
+    next += period * past;
+    skipped += static_cast<std::uint64_t>(past);
+    if (now - next <= tolerance) {
+        return true;
+    }
+    ++skipped;
+    next += period;
+    return false;
+}
+
+std::optional<EthercatHandle::TimePoint> EthercatHandle::SendScheduled(
+    std::chrono::microseconds period, PdoGrid* grid) {
+    if (Ok() && pending_output_.empty()) {
+        PrepareNextFrame(pending_output_);
+    }
+
+    auto node = grid ? grid->next : timing_.start;
+    discarded_tails_ += tx_fragments_.Filter(pending_output_, node, io_.now(), period);
+    WriteOutputs(pending_output_);
+    if (io_.prepare_output) {
+        io_.prepare_output();
+    }
+    for (;;) {
+        const auto ready = io_.now();
+        timing_.send = ready;
+        timing_.output_gap = CheckOutputGap(ready);
+        if (timing_.output_gap || !running_.load() || (grid && !grid->Due(ready, skipped_nodes_))) {
+            timing_.received = ready;
+            return std::nullopt;
+        }
+        if (!grid || grid->next == node) {
+            break;
+        }
+        // 跨入了更新的有效节点。仅在需要剔除续片时重新拷贝 IOmap，之后再次取时。
+        node = grid->next;
+        const auto removed = tx_fragments_.Filter(pending_output_, node, ready, period);
+        if (removed) {
+            discarded_tails_ += removed;
+            WriteOutputs(pending_output_);
+        }
+    }
+    io_.send(&ctx_);
+    timing_.exchanged = true;
+    last_output_ = timing_.send;
+    if (grid) {
+        grid->next += period;
+    }
+    return node;
+}
+
+void EthercatHandle::ExchangeOnce(std::chrono::microseconds period, PdoGrid* grid) {
+    timing_ = {};
+    timing_.start = io_.now();
+    timing_.node = grid ? grid->next : timing_.start;
+    if (!running_.load() || remap_required_) {
+        timing_.received = timing_.send = timing_.start;
         return;
     }
     const bool was_operational = in_operational_.load();
-    OutputFrame frame;
-    if (was_operational) {
-        PrepareNextFrame(frame);
+    const auto sent_node = SendScheduled(period, grid);
+    if (!sent_node) {
+        return;
     }
-    WriteOutputs(frame);
-
-    {
-        ENCOS_TRACY_ZONE("EtherCAT::SendProcessData");
-        io_.send(&ctx_);
+    const int work_counter = io_.receive(&ctx_, EC_TIMEOUTRET);
+    timing_.received = io_.now();
+    tx_fragments_.Sent(pending_output_, *sent_node, timing_.send);
+    pending_output_.clear();
+    if (!running_.load()) {
+        return;
     }
-    {
-        ENCOS_TRACY_ZONE("EtherCAT::ReceiveProcessData");
-        wkc_.store(io_.receive(&ctx_, EC_TIMEOUTRET));
+    wkc_.store(work_counter);
+    const bool bad_wkc = !ValidWkc();
+    timing_.output_gap = CheckOutputGap(timing_.received);
+    if (timing_.output_gap) {
+        if (bad_wkc) {
+            wkc_error_count_.fetch_add(1);
+            LogBadWkc();
+        }
+        return;
     }
-
-    const bool bad_wkc = wkc_.load() < expected_wkc_.load() || expected_wkc_.load() <= 0;
+    if (has_gateways_ && slaves_operational_ && !bad_wkc) {
+        // 同一映射进入 OP 后计数应保持稳定，额外邮箱计数不能掩盖后续输入丢失。
+        confirmed_wkc_ = work_counter;
+    }
+    if (has_gateways_ && bad_wkc) {
+        if (was_operational || wkc_error_count_.load() == 0) {
+            LogBadWkc();
+            DegradedHandler();
+        }
+        wkc_error_count_.fetch_add(1);
+        return;
+    }
     if (wkc_error_iteration_.load() >= kWkcErrorPeriod) {
         wkc_error_iteration_.store(0);
         wkc_error_count_.store(0);
@@ -778,51 +1066,119 @@ void EthercatHandle::ExchangeOnce(std::chrono::microseconds period) {
     if (Ok()) {
         ReceiveCallback callback = CopyReceiveCallback();
         if (callback) {
-            callback(ReadInputs(period));
+            const auto messages = ReadInputs(period);
+            timing_.dispatch = io_.now();
+            callback(messages);
             return;
         }
     }
     ResetInputFragments();
 }
 
+void EthercatHandle::LogOverrun(std::uint64_t skipped) const {
+    const auto us = [](Clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    };
+    const auto dispatch = timing_.dispatch == TimePoint{} ? timing_.delivered : timing_.dispatch;
+    logger_->warn(
+        "EtherCAT skipped {} PDO nodes (total {}, discarded FD tails {}); last exchange: "
+        "start_delay={} prepare={} SOEM={} decode={} callback={} reconfigure={} us",
+        skipped, skipped_nodes_, discarded_tails_, us(timing_.start - timing_.node),
+        us(timing_.send - timing_.start), us(timing_.received - timing_.send),
+        us(dispatch - timing_.received), us(timing_.delivered - dispatch),
+        us(timing_.serviced - timing_.delivered));
+}
+
 void EthercatHandle::Loop(std::chrono::microseconds period) {
     if (period.count() <= 0) {
         throw std::invalid_argument("EtherCAT loop period must be positive");
     }
+    const std::lock_guard<std::mutex> owner(owner_mutex_);
+    if (!running_.load()) {
+        return;
+    }
+    const auto* previous_loop = std::exchange(current_loop, this);
+    const auto cleanup = encos::utils::MakeScopeExit([&] {
+        DiscardPreparedOutput();
+        current_loop = previous_loop;
+    });
     ResetInputFragments();
-    auto next_wake = std::chrono::steady_clock::now();
-    auto last_overrun_warn = std::chrono::steady_clock::now();
-    bool has_warned_overrun = false;
-    auto next_state_check = next_wake;
-    bool first_cycle = true;
+    const auto tick = std::chrono::duration_cast<Clock::duration>(period);
+    PdoGrid grid{io_.now(), tick,
+                 std::min(tick / 10, Clock::duration(std::chrono::microseconds(100)))};
+    auto next_state_check = grid.next;
+    auto next_warning = grid.next;
+    std::uint64_t reported_skips = skipped_nodes_;
+    bool starting = true;
 
     while (running_.load()) {
         ENCOS_TRACY_ZONE("EtherCAT::Cycle");
-        next_wake += period;
-        const bool wkc_invalid = wkc_.load() < expected_wkc_.load() || expected_wkc_.load() <= 0;
-
-        if ((first_cycle || !in_operational_.load() ||
-             ctx_.grouplist[current_group_].docheckstate || wkc_invalid) &&
-            std::chrono::steady_clock::now() >= next_state_check) {
+        auto now = io_.now();
+        if (CheckOutputGap(now)) {
+            next_state_check = now;
+        }
+        // 50 ms 仅用于异常复查。健康网络完成首轮确认后只校验过程数据 WKC。
+        const bool needs_check = starting || !Ok() || ctx_.grouplist[0].docheckstate || !ValidWkc();
+        if (needs_check && now >= next_state_check) {
+            const bool rebuilding = remap_required_;
             CheckState();
-            next_state_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+            now = io_.now();
+            if (starting || (rebuilding && !remap_required_)) {
+                grid.next = now;
+            }
+            next_state_check = now + kStateInterval;
+            if (remap_required_) {
+                next_state_check = rebuilding ? now + kRetryDiscovery : now;
+            }
         }
-        ExchangeOnce(period);
-        ServicePendingReconfigure();
-        first_cycle = false;
-        if (wkc_.load() < expected_wkc_.load() || expected_wkc_.load() <= 0) {
-            next_state_check = std::chrono::steady_clock::now();
+        starting = false;
+        if (!running_.load()) {
+            break;
         }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (now <= next_wake) {
-            platform::SleepUntil(next_wake);
-        } else if (!has_warned_overrun || now - last_overrun_warn >= std::chrono::seconds(1)) {
-            last_overrun_warn = now;
-            has_warned_overrun = true;
-            logger_->warn(
-                "Loop overrun by {} us",
-                std::chrono::duration_cast<std::chrono::microseconds>(now - next_wake).count());
+        if (!remap_required_ && grid.Due(now, skipped_nodes_)) {
+            ExchangeOnce(period, &grid);
+            now = io_.now();
+            timing_.serviced = timing_.delivered = now;
+            if (!running_.load()) {
+                break;
+            }
+            if (timing_.output_gap || CheckOutputGap(now)) {
+                next_state_check = now;
+                continue;
+            }
+            if (timing_.exchanged) {
+                if (!ValidWkc()) {
+                    next_state_check = now;
+                    if (has_gateways_) {
+                        // 网关已暂停业务，先诊断映射，避免使用失效通道下发时序。
+                        continue;
+                    }
+                }
+                ServicePendingReconfigure();
+                now = io_.now();
+                timing_.serviced = now;
+                if (!running_.load()) {
+                    break;
+                }
+                if (CheckOutputGap(now)) {
+                    next_state_check = now;
+                    continue;
+                }
+            }
+        }
+        const auto wake =
+            remap_required_ ? std::min(next_state_check, now + kStateInterval) : grid.next;
+        if (skipped_nodes_ != reported_skips && now >= next_warning) {
+            LogOverrun(skipped_nodes_ - reported_skips);
+            reported_skips = skipped_nodes_;
+            next_warning = now + std::chrono::seconds(1);
+        }
+        if (wake > io_.now()) {
+            if (io_.sleep_until) {
+                io_.sleep_until(wake);
+            } else {
+                platform::SleepUntil(wake);
+            }
         }
         ENCOS_TRACY_FRAME("EtherCAT");
     }

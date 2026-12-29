@@ -249,10 +249,44 @@ TEST_F(NewFirmwareTests, SetCommunicationModeIsUnsupportedAndSendsNothing) {
     EXPECT_TRUE(adapter->GetRawSentMessages().empty());
 }
 
-TEST_F(NewFirmwareTests, BrakeIsUnsupportedAndSendsNothing) {
-    EXPECT_FALSE(motor->Brake(true));
+TEST_F(NewFirmwareTests, BrakeUses74WithOrWithoutWaiting) {
+    for (const bool wait_for_ack : {true, false}) {
+        adapter->SetReplyMode(wait_for_ack ? FakeReplyMode::Automatic : FakeReplyMode::Manual);
+        for (const bool enabled : {true, false}) {
+            adapter->ClearCommandRecords();
+            ASSERT_TRUE(motor->Brake(enabled, wait_for_ack));
+            const auto messages = adapter->GetRawSentMessages();
+            ASSERT_EQ(messages.size(), 1U);
+            const auto& pack = messages.front().data;
+            EXPECT_EQ(pack.id, 1U);
+            ASSERT_EQ(pack.len, 3);
+            EXPECT_EQ(pack.data[0], 0x74);
+            EXPECT_EQ(pack.data[1], 0x00);
+            EXPECT_EQ(pack.data[2], enabled ? 0x00 : 0x01);
+        }
+    }
+}
+
+TEST_F(NewFirmwareTests, BrakeRequiresMatchingTwoByteAck) {
+    adapter->SetReplyMode(FakeReplyMode::Manual);
+    MotorPackMsg ack{};
+    ack.id = 1;
+    ack.len = 2;
+    adapter->SetDecodedCommandObserver([&](const FakeCommandRecord&) {
+        adapter->InjectMessage(MotorMessage{0, ack});
+    });
+    for (const uint8_t header : {0xA0, 0xC0}) {
+        ack.data[0] = header;
+        ack.data[1] = 0;
+        EXPECT_TRUE(motor->Brake(true));
+        EXPECT_FALSE(motor->Brake(false));
+        ack.data[1] = 1;
+        EXPECT_TRUE(motor->Brake(false));
+    }
+    ack.data[0] = 0xC6;
     EXPECT_FALSE(motor->Brake(false));
-    EXPECT_TRUE(adapter->GetRawSentMessages().empty());
+    adapter->ClearDecodedCommandObserver();
+    EXPECT_FALSE(motor->Brake(false));
 }
 
 TEST_F(NewFirmwareTests, StopMapsEveryModeToDampingBrake) {

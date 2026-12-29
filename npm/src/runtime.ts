@@ -135,6 +135,10 @@ export class Runtime {
   }
   getVersion(): string { return this._invoke('runtime.getVersion') }
   getAvailableAdapterTypes(): string[] { return this._invoke('runtime.getAvailableAdapterTypes') }
+  /** 返回当前可加载的外部设备插件类型。 */
+  getAvailableDeviceTypes(requireControl = false): string[] {
+    return this.backend.kind === 'native' ? this._invoke('runtime.getAvailableDeviceTypes', { requireControl }) : []
+  }
   getAvailableInterface(type: string): string[] { return this._invoke('runtime.getAvailableInterface', { type }) }
   clearLogger(): void { this._invoke('runtime.clearLogger') }
   clearLoggers(): void { this.clearLogger() }

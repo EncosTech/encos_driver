@@ -158,6 +158,12 @@ BaseAdapter* EncosDriverManager::CreateAdapterWithFactory(const std::string& int
 BaseAdapter* EncosDriverManager::CreateAdapterWithFactory(const std::string& interface_name,
                                                           const std::string& extend_json,
                                                           AdapterFactory factory) {
+    return CreateTypedAdapter({}, interface_name, extend_json, std::move(factory));
+}
+BaseAdapter* EncosDriverManager::CreateTypedAdapter(const std::string& type,
+                                                    const std::string& interface_name,
+                                                    const std::string& extend_json,
+                                                    AdapterFactory factory) {
     using driver_manager_internal::AwaitOrLead;
     using driver_manager_internal::CompletePending;
     using driver_manager_internal::PendingCreation;
@@ -170,6 +176,14 @@ BaseAdapter* EncosDriverManager::CreateAdapterWithFactory(const std::string& int
         platform::UniqueLock<platform::Mutex> lock(impl_->object_mutex);
         for (;;) {
             const auto found = impl_->adapters.find(interface_name);
+            if (!type.empty() &&
+                (found == impl_->adapters.end() || !impl_->deleting.count(found->second))) {
+                const auto owner = impl_->adapter_types.find(interface_name);
+                if (owner != impl_->adapter_types.end() && owner->second != type)
+                    throw std::runtime_error("Interface '" + interface_name + "' is in use by " +
+                                             owner->second + ", cannot create " + type +
+                                             " until it is released");
+            }
             if (found != impl_->adapters.end()) {
                 auto* adapter = found->second;
                 if (impl_->deleting.count(adapter) == 0) {
@@ -188,6 +202,14 @@ BaseAdapter* EncosDriverManager::CreateAdapterWithFactory(const std::string& int
                 nullptr) {
                 // 等待期间已发布的实例可能又被销毁，重新查询当前登记实例。
                 continue;
+            }
+            if (!type.empty()) {
+                try {
+                    impl_->adapter_types.emplace(interface_name, type);
+                } catch (...) {
+                    impl_->pending_adapters.erase(interface_name);
+                    throw;
+                }
             }
             break;
         }
@@ -255,6 +277,7 @@ BaseAdapter* EncosDriverManager::CreateAdapterWithFactory(const std::string& int
         delete adapter;
         platform::LockGuard<platform::Mutex> lock(impl_->object_mutex);
         impl_->pending_adapters.erase(interface_name);
+        impl_->adapter_types.erase(interface_name);
         CompletePending(publication, nullptr, std::current_exception());
         throw;
     }

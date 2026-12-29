@@ -171,6 +171,7 @@ function(encos_configure_tests)
         tests/core/motor/pos_control_test.cc
         tests/core/motor/spd_control_test.cc
         tests/core/motor/cur_control_test.cc
+        tests/core/motor/feedback_current_test.cc
         tests/core/motor/tor_control_test.cc
         tests/core/motor/stop_test.cc
         tests/core/motor/firmware_version_test.cc
@@ -213,6 +214,36 @@ function(encos_configure_tests)
             tests/ethercat_base_handle_test.cc
         )
         target_link_libraries(${ENCOS_DRIVER_BASE_TEST_TARGET} PRIVATE EthercatBaseHandle)
+    endif()
+
+    # 仅此程序用链接器替换 SOEM 网卡收发，避免影响其他插件测试。
+    if(TARGET EthercatHandle AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(EthercatNativeMappingTests
+            plugins/adapter/ethercat/test/ethercat_native_mapping_test.cc
+        )
+        target_link_libraries(EthercatNativeMappingTests PRIVATE EthercatHandle GTest::gtest_main)
+        target_link_options(EthercatNativeMappingTests PRIVATE
+            LINKER:--wrap=ecx_srconfirm
+            LINKER:--wrap=ecx_outframe_red
+            LINKER:--wrap=ecx_waitinframe
+        )
+        gtest_discover_tests(EthercatNativeMappingTests)
+    endif()
+
+    # 仅在此程序替换内核资源调用，保留真实 BPF 对象解析及内存映射。
+    if(TARGET EthernetXdpSession AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(EthernetXdpSessionTests
+            plugins/adapter/ethernet/test/ethernet_xdp_session_test.cc)
+        target_link_libraries(EthernetXdpSessionTests PRIVATE EthernetXdpSession GTest::gtest_main)
+        target_compile_definitions(EthernetXdpSessionTests PRIVATE
+            ENCOS_TEST_BPF_OBJECT="${CMAKE_BINARY_DIR}/plugins/ethernet_xdp.bpf.o")
+        add_dependencies(EthernetXdpSessionTests EthernetXdpFilter)
+        foreach(symbol IN ITEMS bpf_object__load bpf_object__find_map_fd_by_name bpf_map_update_elem
+                bpf_program__fd bpf_xdp_attach bpf_xdp_detach xsk_socket__create xsk_socket__fd
+                xsk_socket__delete xsk_umem__create xsk_umem__delete)
+            target_link_options(EthernetXdpSessionTests PRIVATE "LINKER:--wrap=${symbol}")
+        endforeach()
+        gtest_discover_tests(EthernetXdpSessionTests)
     endif()
 
     add_executable(EncosManagerShutdownThrowTest

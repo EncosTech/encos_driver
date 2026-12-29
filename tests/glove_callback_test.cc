@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -111,13 +112,13 @@ bool WaitForRawMessages(const FakeAdapter& adapter, std::size_t expected_count) 
 
 bool WaitForActiveGloveOperations(EncosDriverManager& manager, Glove* glove,
                                   std::size_t expected_count) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (std::chrono::steady_clock::now() < deadline) {
         if (DriverManagerTestAccess::GetActiveGloveOperationCount(manager, glove) >=
             expected_count) {
             return true;
         }
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return DriverManagerTestAccess::GetActiveGloveOperationCount(manager, glove) >= expected_count;
 }
@@ -135,6 +136,26 @@ struct StatusEvents {
         condition.notify_all();
     }
 };
+
+TEST_F(MotorTestFixture, GloveStatusTimeoutExpiresIndividualEncoders) {
+    using namespace std::chrono_literals;
+    auto* glove = adapter->GetGlove(0);
+    ASSERT_NE(glove, nullptr);
+    EXPECT_EQ(glove->GetStatusTimeout(), 0ms);
+    glove->SetStatusTimeout(2ms);
+    adapter->InjectMessage(MakeGloveEncoderFrame(0, 0, 42));
+    std::this_thread::sleep_for(5ms);
+    GloveStatus snapshot{};
+    glove->SetOnStatus([&](const GloveStatus& status) {
+        snapshot = status;
+    });
+    glove->SetStatusTimeout(1s);
+    InjectEncoderWindow(adapter, 0, 0);
+    EXPECT_TRUE(HasOnlyMissingEncoder(snapshot, 0, 0));
+    EXPECT_TRUE(HasOnlyMissingEncoder(glove->GetStatus(), 0, 0));
+    adapter->InjectMessage(MakeGloveEncoderFrame(0, 0, 42));
+    EXPECT_TRUE(HasCompleteSnapshot(glove->GetStatus()));
+}
 
 TEST_F(MotorTestFixture, GloveIsolatesStatusCallbackExceptions) {
     auto* glove = adapter->GetGlove(0);
@@ -729,44 +750,59 @@ TEST_F(MotorTestFixture, GloveDestructionWaitsForInFlightCalibration) {
     adapter->ClearDecodedCommandObserver();
 }
 
-TEST_F(MotorTestFixture, GloveDestructionDrainsQueuedCalibrationCalls) {
+void ExpectQueuedCalibrationsDrained(FakeAdapter* adapter, Glove* glove,
+                                     const std::function<bool()>& destroy) {
     auto& manager = EncosDriverManager::Instance();
-    auto* glove = adapter->GetGlove(0);
-    ASSERT_NE(glove, nullptr);
-    adapter->ClearCommandRecords();
-
+    // 在发送回调中持有第一次校准，直到销毁流程开始等待，避免依赖 5 ms 的应答窗口。
+    std::promise<void> first_sent;
+    std::promise<void> draining;
+    auto release = draining.get_future().share();
+    adapter->SetDecodedCommandObserver([&first_sent, release](const FakeCommandRecord& record) {
+        if (record.bus_idx == 0) {
+            first_sent.set_value();
+            EXPECT_EQ(release.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        }
+    });
     auto first = std::async(std::launch::async, [glove] {
         return glove->CalibrateByMask(0, ENCOS_GLOVE_CALI_E(0));
     });
-    ASSERT_TRUE(WaitForRawMessages(*adapter, 1));
+    const auto sent = first_sent.get_future().wait_for(std::chrono::seconds(3));
+    adapter->ClearDecodedCommandObserver();
+    ASSERT_EQ(sent, std::future_status::ready);
+
     auto second = std::async(std::launch::async, [glove] {
         return glove->CalibrateByMask(1, ENCOS_GLOVE_CALI_E(1));
     });
-
     ASSERT_TRUE(WaitForActiveGloveOperations(manager, glove, 2));
-    EXPECT_TRUE(manager.DestroyGlove(glove));
+
+    std::once_flag release_once;
+    DriverManagerTestAccess::SetWaitHook(manager, [&] {
+        std::call_once(release_once, [&] {
+            draining.set_value();
+        });
+    });
+    const bool destroyed = destroy();
+    DriverManagerTestAccess::SetWaitHook(manager, {});
+    ASSERT_TRUE(destroyed);
     EXPECT_EQ(first.get(), GloveCalibrationStatus::Timeout);
     EXPECT_EQ(second.get(), GloveCalibrationStatus::Timeout);
+}
+
+TEST_F(MotorTestFixture, GloveDestructionDrainsQueuedCalibrationCalls) {
+    auto* glove = adapter->GetGlove(0);
+    ASSERT_NE(glove, nullptr);
+    ExpectQueuedCalibrationsDrained(adapter, glove, [glove] {
+        return EncosDriverManager::Instance().DestroyGlove(glove);
+    });
 }
 
 TEST_F(MotorTestFixture, AdapterDestructionDrainsQueuedGloveCalibrationCalls) {
     auto& manager = EncosDriverManager::Instance();
     auto* glove = adapter->GetGlove(0);
     ASSERT_NE(glove, nullptr);
-    adapter->ClearCommandRecords();
-
-    auto first = std::async(std::launch::async, [glove] {
-        return glove->CalibrateByMask(0, ENCOS_GLOVE_CALI_E(0));
-    });
-    ASSERT_TRUE(WaitForRawMessages(*adapter, 1));
-    auto second = std::async(std::launch::async, [glove] {
-        return glove->CalibrateByMask(1, ENCOS_GLOVE_CALI_E(1));
-    });
-
-    ASSERT_TRUE(WaitForActiveGloveOperations(manager, glove, 2));
-    EXPECT_TRUE(manager.DestroyAdapter(adapter));
-    EXPECT_EQ(first.get(), GloveCalibrationStatus::Timeout);
-    EXPECT_EQ(second.get(), GloveCalibrationStatus::Timeout);
+    ASSERT_NO_FATAL_FAILURE(ExpectQueuedCalibrationsDrained(adapter, glove, [&] {
+        return manager.DestroyAdapter(adapter);
+    }));
     const std::string replacement_name = "QueuedGloveCalibrationReplacement";
     adapter = static_cast<FakeAdapter*>(manager.CreateAdapterWithFactory(replacement_name, [&] {
         return new FakeAdapter(replacement_name);

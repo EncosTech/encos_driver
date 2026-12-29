@@ -150,12 +150,11 @@ std::optional<FeedbackStruct<FeedbackType>> DecodeFeedback(const MotorPackMsg& p
                        static_cast<uint32_t>(pack.data[4]);
         float position = 0.0f;
         std::memcpy(&position, &raw, sizeof(float));
-        int cur_int = static_cast<int>(pack.data[5] << 8 | pack.data[6]);
 
         MotorFeedbackMsg2 fb{};
         fb.error = error;
         fb.position = position / 180.f * M_PIf;
-        fb.current = static_cast<float>(cur_int) / 100.0f;
+        fb.current = static_cast<float>(read_i16_be(&pack.data[5])) / 100.0f;
         fb.motor_temperature = DecodeTemperature(pack.data[7], ranges.fw_version);
         return fb;
     } else {
@@ -165,12 +164,11 @@ std::optional<FeedbackStruct<FeedbackType>> DecodeFeedback(const MotorPackMsg& p
                        static_cast<uint32_t>(pack.data[4]);
         float speed = 0.0f;
         std::memcpy(&speed, &raw, sizeof(float));
-        int cur_int = static_cast<int>(pack.data[5] << 8 | pack.data[6]);
 
         MotorFeedbackMsg3 fb{};
         fb.error = error;
         fb.speed = speed / 30.f * M_PIf;
-        fb.current = static_cast<float>(cur_int) / 100.0f;
+        fb.current = static_cast<float>(read_i16_be(&pack.data[5])) / 100.0f;
         fb.motor_temperature = DecodeTemperature(pack.data[7], ranges.fw_version);
         return fb;
     }

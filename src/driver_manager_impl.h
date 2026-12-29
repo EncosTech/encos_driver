@@ -169,6 +169,8 @@ struct DeviceRecipe {
     const void* config_token = nullptr;
     /** @brief 认领整条总线：登记为所在总线的兜底接收者而非精确路由 */
     bool claims_bus = false;
+    /** @brief 能与其他电机共用总线的设备允许电机扫描 */
+    bool allows_motor_scan = false;
 };
 struct RouteEntry {
     RouteKey key;
@@ -184,6 +186,7 @@ struct DeviceRegistration {
     std::function<void(void*)> destroy;
     std::vector<RouteEntry> routes;
     EncosDriverManager::CancellationCallback cancel_waiters;
+    bool allows_motor_scan = false;
 };
 
 inline std::int64_t MakeMotorStatusKey(int raw_bus_idx, int motor_idx) {
@@ -255,6 +258,8 @@ struct EncosDriverManager::Impl {
     std::condition_variable_any child_creation_condition;
     std::condition_variable_any deletion_condition;
     std::unordered_map<std::string, BaseAdapter*> adapters;
+    // 从登记创建到退出索引期间，接口名仅允许一个已知插件类型。
+    std::unordered_map<std::string, std::string> adapter_types;
     std::unordered_map<BaseAdapter*, std::string> adapter_names;
     std::unordered_map<driver_manager_internal::BusKey, Bus*, driver_manager_internal::BusKeyHash>
         buses;
@@ -490,6 +495,7 @@ struct EncosDriverManager::Impl {
         platform::LockGuard<platform::Mutex> domain_lock(domain.mutex);
         DeviceRegistration registration{adapter,        bus, recipe.operation_kind,
                                         recipe.destroy, {},  std::move(binding.cancel_waiters)};
+        registration.allows_motor_scan = recipe.allows_motor_scan;
         registration.routes.reserve(recipe.claims_bus ? 1u : recipe.can_ids.size());
         const int raw_idx = bus_keys.at(bus).raw_idx;
 

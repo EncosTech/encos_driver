@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -21,13 +22,16 @@
 namespace {
 constexpr std::size_t kClassicCan2BusMotorSlots = 6;
 constexpr std::size_t kClassicCan8BusMotorSlots = 24;
-constexpr std::size_t kMaxCanFdBusCount = 8;
-constexpr std::size_t kMaxCanFdMotorsPerBus = 10;
-constexpr std::size_t kMaxCanFdMotorSlots = kMaxCanFdBusCount * kMaxCanFdMotorsPerBus;
 constexpr std::size_t kMaxPdoEntriesPerMapping = 255;
 constexpr auto kSlaveStateLogPeriod = std::chrono::milliseconds(50);
 constexpr std::size_t kClassicCan8BusMappedBytes =
     2 + (kClassicCan8BusMotorSlots * sizeof(EthercatCanSlot));  // without reserved[2]
+
+std::string HexValue(std::uint32_t value, int width) {
+    char text[11];
+    std::snprintf(text, sizeof(text), "0x%0*x", width, static_cast<unsigned>(value));
+    return text;
+}
 
 const char* al_state_to_string(unsigned int al_state) {
     switch (al_state) {
@@ -57,8 +61,7 @@ const char* wc_state_to_string(ec_wc_state_t wc_state) {
     }
 }
 
-// 通过主站当前扫描到的 PDO 信息统计某个 slave 的输出 PDO 字节数。
-// 这里等价于 SOEM 中用 Obytes 判定帧格式：输出区大小匹配普通 CAN 或 CAN FD 布局即采用对应格式。
+// 仅用于未匹配 8CAN 网关身份的固定格式设备。
 std::size_t detect_output_bytes(ec_master_t* master, uint16_t slave_pos, uint8_t sync_count) {
     std::size_t output_bits = 0;
     for (uint8_t sync = 0; sync < sync_count; ++sync) {
@@ -89,13 +92,14 @@ std::size_t detect_output_bytes(ec_master_t* master, uint16_t slave_pos, uint8_t
     return (output_bits + 7U) / 8U;
 }
 
-struct FragmentedPdoSyncs {
+struct MatchingPdoSyncs {
     uint8_t output;
     uint8_t input;
 };
 
-std::optional<FragmentedPdoSyncs> FindFragmentedPdoSyncs(ec_master_t* master, uint16_t slave,
-                                                         uint8_t sync_count) {
+std::optional<MatchingPdoSyncs> FindMatchingPdoSyncs(ec_master_t* master, uint16_t slave,
+                                                     uint8_t sync_count,
+                                                     std::size_t expected_bytes) {
     std::optional<uint8_t> output;
     std::optional<uint8_t> input;
     for (uint8_t sync = 0; sync < sync_count; ++sync) {
@@ -130,7 +134,7 @@ std::optional<FragmentedPdoSyncs> FindFragmentedPdoSyncs(ec_master_t* master, ui
                 bits += entry.bit_length;
             }
         }
-        if (bits != 8 * sizeof(EthercatCanFdMsg3x10)) {
+        if (bits != 8 * expected_bytes) {
             return std::nullopt;
         }
         selected = sync;
@@ -138,7 +142,7 @@ std::optional<FragmentedPdoSyncs> FindFragmentedPdoSyncs(ec_master_t* master, ui
     if (!output || !input) {
         return std::nullopt;
     }
-    return FragmentedPdoSyncs{*output, *input};
+    return MatchingPdoSyncs{*output, *input};
 }
 
 // AX58100 的 0x7010/0x6000 PDO 模式是：
@@ -192,6 +196,37 @@ std::vector<ec_pdo_info_t> make_pdo_infos(
     return pdo_infos;
 }
 
+// IgH 会复制扫描时的映射。复用只读块之前先排除分配已变但总长度相同的旧缓存。
+void CheckBlockAssignment(ec_master_t* master, std::uint16_t slave, std::uint8_t sync,
+                          const std::vector<ethercat::igh::Mapping>& mappings) {
+    const auto mismatch = [slave, sync] {
+        return std::runtime_error(
+            "EthercatIGH cached PDOs differ from active SDO mapping at slave " +
+            std::to_string(slave) + " SM" + std::to_string(sync));
+    };
+    ec_sync_info_t cached{};
+    if (ecrt_master_get_sync_manager(master, slave, sync, &cached) != 0 ||
+        cached.n_pdos != mappings.size()) {
+        throw mismatch();
+    }
+    for (std::uint16_t i = 0; i < mappings.size(); ++i) {
+        ec_pdo_info_t block{};
+        if (ecrt_master_get_pdo(master, slave, sync, i, &block) != 0 ||
+            block.index != mappings[i].index || block.n_entries != mappings[i].entries.size()) {
+            throw mismatch();
+        }
+        for (std::uint16_t j = 0; j < block.n_entries; ++j) {
+            ec_pdo_entry_info_t entry{};
+            const auto& expected = mappings[i].entries[j];
+            if (ecrt_master_get_pdo_entry(master, slave, sync, i, j, &entry) != 0 ||
+                entry.index != expected.index || entry.subindex != expected.subindex ||
+                entry.bit_length != expected.bit_length) {
+                throw mismatch();
+            }
+        }
+    }
+}
+
 }  // namespace
 
 EthercatIGHHandle::EthercatIGHHandle(std::string interface_name, LoggerPtr logger,
@@ -200,6 +235,7 @@ EthercatIGHHandle::EthercatIGHHandle(std::string interface_name, LoggerPtr logge
       interface_name_(std::move(interface_name)),
       extend_(std::move(extend)) {
     cycle_period_ = encos::ethercat::ExtractCyclePeriod(extend_);
+    pdo_requests_ = ethercat::ExtractPdoRequests(extend_);
     if (interface_name_.empty() ||
         !std::all_of(interface_name_.begin(), interface_name_.end(), [](unsigned char character) {
             return std::isdigit(character) != 0;
@@ -214,6 +250,7 @@ EthercatIGHHandle::EthercatIGHHandle(std::string interface_name, LoggerPtr logge
                                     "'.");
     }
 
+    running_.store(true);
     try {
         if (!Initialize()) {
             throw std::runtime_error("Failed to Initialize IGH EtherCAT master");
@@ -267,10 +304,23 @@ bool EthercatIGHHandle::Initialize() {
         logger_->error("No slaves found on IGH master {}.", master_index_);
         return false;
     }
+    if (master_info.slave_count > 0x8000) {
+        throw std::runtime_error("EthercatIGH slave count exceeds bus index range");
+    }
+    if (!slave_vendor_ids_.empty() && master_info.slave_count != slave_vendor_ids_.size()) {
+        logger_->error("IGH topology changed during recovery. Refusing to reuse slave indices.");
+        return false;
+    }
     slave_count_ = static_cast<std::size_t>(master_info.slave_count);
+    for (const auto& [position, overrides] : pdo_requests_) {
+        if (static_cast<std::size_t>(position) >= slave_count_) {
+            throw std::invalid_argument("EthercatIGH 'slots' refers to an absent slave");
+        }
+    }
 
-    // 按每个 slave 的实时 PDO 大小建立独立配置，避免把 slave0 的格式错误套用到其他 slave。
-    ConfigureSlaveConfigs();
+    // 逐站识别实际 PDO 分配，检查该主站可支持的配置。
+    ethercat::PdoConfiguration plan(pdo_requests_);
+    ConfigureSlaveConfigs(plan);
 
     // 2) 创建 process data domain
     domain_ = ecrt_master_create_domain(master_);
@@ -280,7 +330,7 @@ bool EthercatIGHHandle::Initialize() {
     }
 
     // 3) 建立 slave PDO 配置 + domain entry 注册
-    if (!ConfigureDomainEntries()) {
+    if (!ConfigureDomainEntries(plan)) {
         return false;
     }
 
@@ -294,45 +344,117 @@ bool EthercatIGHHandle::Initialize() {
         return false;
     }
 
+    // 所有从站的域和时序都通过预检后，才允许在 PRE-OP 修改实际对象字典。
+    // 未显式指定的动态网关也可能需要恢复默认映射。
+    for (std::uint16_t slave = 0; slave < slave_count_; ++slave) {
+        if (!plan.HasChanges(slave)) {
+            continue;
+        }
+        ec_slave_info_t info{};
+        if (ecrt_master_get_slave(master_, slave, &info) != 0 ||
+            info.al_state != EC_AL_STATE_PREOP) {
+            throw std::runtime_error("EthercatIGH gateway left PRE-OP before PDO configuration");
+        }
+    }
+    plan.Apply();
+
     // 4) 激活 master 并获取 process data 内存基址
     if (ecrt_master_activate(master_)) {
         logger_->error("ecrt_master_activate failed.");
         return false;
     }
 
+    const auto domain_size = ecrt_domain_size(domain_);
     domain_pd_ = ecrt_domain_data(domain_);
-    if (!domain_pd_) {
-        logger_->error("ecrt_domain_data returned null.");
+    if (!domain_pd_ || domain_size == 0 || domain_size > kEthercatMaxIoMapSize) {
+        logger_->error("IGH invalid process data domain ({} bytes).", domain_size);
         return false;
     }
-
-    const auto domain_size = ecrt_domain_size(domain_);
-    constexpr auto bytes = sizeof(EthercatCanFdMsg3x10);
     for (std::size_t slave = 0; slave < slave_count_; ++slave) {
         const auto& offsets = slave_offsets_[slave];
-        if (slave_configs_[slave].format == SlaveFormat::CanFd3Bus10Slots &&
-            (domain_size < bytes || offsets.fragmented_input > domain_size - bytes ||
-             offsets.fragmented_output > domain_size - bytes)) {
-            logger_->error("IGH slave {} has a 420-byte PDO outside the process data domain.",
-                           slave);
+        const auto& config = slave_configs_[slave];
+        const auto bytes = config.message_size;
+        if (UsesMappedRegion(config) &&
+            (domain_size < bytes || offsets.mapped_input > domain_size - bytes ||
+             offsets.mapped_output > domain_size - bytes)) {
+            logger_->error("IGH slave {} has a {}-byte PDO outside the process data domain.", slave,
+                           bytes);
             return false;
         }
     }
 
     outputs_cleared_ = false;
-    in_operational_.store(true);
-    running_.store(true);
+    master_state_ = {};
+    domain_state_ = {};
+    if (has_gateway_ && !WaitForGateway()) {
+        return false;
+    }
+    ResetTraffic();
+    in_operational_.store(running_.load());
     return true;
 }
 
-bool EthercatIGHHandle::ConfigureDomainEntries() {
+void EthercatIGHHandle::RegisterGatewaySync(std::uint16_t slave, ec_direction_t direction,
+                                            bool changing_layout) {
+    auto* sc = slave_config_handles_[slave];
+    const auto& config = slave_configs_[slave];
+    const auto& layout = *config.layout;
+    const auto mappings = ethercat::igh::BuildMappings(layout, direction);
+    const bool output = direction == EC_DIR_OUTPUT;
+    const std::uint8_t sync = output ? 2 : 3;
+    const auto watchdog = output ? EC_WD_ENABLE : EC_WD_DISABLE;
+    if (ecrt_slave_config_sync_manager(sc, sync, direction, watchdog) != 0) {
+        throw std::runtime_error("EthercatIGH failed to configure gateway SyncManager");
+    }
+    // 原有块可能为只读。主动恢复四块布局时仍需替换 IgH 中的旧通道映射。
+    if (layout.uses_blocks && !changing_layout) {
+        CheckBlockAssignment(master_, slave, sync, mappings);
+    } else {
+        if (ecrt_slave_config_pdo_assign_clear(sc, sync) != 0) {
+            throw std::runtime_error("EthercatIGH failed to clear gateway PDO assignment");
+        }
+        for (const auto& mapping : mappings) {
+            if (ecrt_slave_config_pdo_assign_add(sc, sync, mapping.index) != 0 ||
+                ecrt_slave_config_pdo_mapping_clear(sc, mapping.index) != 0) {
+                throw std::runtime_error("EthercatIGH failed to assign gateway PDO");
+            }
+            for (const auto& entry : mapping.entries) {
+                if (ecrt_slave_config_pdo_mapping_add(sc, mapping.index, entry.index,
+                                                      entry.subindex, entry.bit_length) != 0) {
+                    throw std::runtime_error("EthercatIGH failed to register gateway PDO entry");
+                }
+            }
+        }
+    }
+    for (const auto& expected : ethercat::igh::ExpectedAssignments(mappings, direction)) {
+        auto* request = ecrt_slave_config_create_sdo_request(sc, expected.index, expected.subindex,
+                                                             expected.size);
+        if (!request) {
+            throw std::runtime_error("EthercatIGH failed to allocate gateway SDO readback");
+        }
+        gateway_checks_.push_back({request, slave, expected});
+    }
+    // 最后一项固定为 8 位数据，注册首尾两个位置即可在激活前核对整段跨度。
+    const int offset = ecrt_slave_config_reg_pdo_entry_pos(sc, sync, 0, 0, domain_, nullptr);
+    const int last = ecrt_slave_config_reg_pdo_entry_pos(
+        sc, sync, static_cast<unsigned>(mappings.size() - 1),
+        static_cast<unsigned>(mappings.back().entries.size() - 1), domain_, nullptr);
+    if (offset < 0 || last < offset ||
+        static_cast<std::size_t>(last - offset) + 1 != layout.total_bytes) {
+        throw std::runtime_error("EthercatIGH gateway FMMU length differs from SDO layout");
+    }
+    auto& offsets = slave_offsets_[slave];
+    auto& position = output ? offsets.mapped_output : offsets.mapped_input;
+    position = static_cast<unsigned int>(offset);
+}
+
+bool EthercatIGHHandle::ConfigureDomainEntries(const ethercat::PdoConfiguration& plan) {
+    gateway_checks_.clear();
     slave_config_handles_.assign(slave_count_, nullptr);
     slave_states_.assign(slave_count_, {});
     slave_reached_operational_.assign(slave_count_, false);
 
     std::vector<ec_pdo_entry_reg_t> regs;
-    regs.reserve((kMaxCanFdMotorSlots * 11) * 2 * slave_count_ + 1);
-
     for (std::size_t slave = 0; slave < slave_count_; ++slave) {
         if (slave >= slave_configs_.size()) {
             logger_->error("Missing slave config for slave {}.", slave);
@@ -358,19 +480,28 @@ bool EthercatIGHHandle::ConfigureDomainEntries() {
         }
         slave_config_handles_[slave] = sc;
 
-        if (config.format == SlaveFormat::CanFd3Bus10Slots) {
+        if (config.layout) {
+            const auto position = static_cast<std::uint16_t>(slave);
+            const bool changing_layout = plan.HasChanges(position);
+            RegisterGatewaySync(position, EC_DIR_OUTPUT, changing_layout);
+            RegisterGatewaySync(position, EC_DIR_INPUT, changing_layout);
+            continue;
+        }
+
+        if (UsesMappedRegion(config)) {
             auto& off = slave_offsets_[slave];
             // 从站的默认 PDO 映射已规定数据区布局，按同步管理器位置注册完整数据区。
-            const int output = ecrt_slave_config_reg_pdo_entry_pos(sc, off.fragmented_output_sync,
-                                                                   0, 0, domain_, nullptr);
-            const int input = ecrt_slave_config_reg_pdo_entry_pos(sc, off.fragmented_input_sync, 0,
-                                                                  0, domain_, nullptr);
+            const int output = ecrt_slave_config_reg_pdo_entry_pos(sc, off.mapped_output_sync, 0, 0,
+                                                                   domain_, nullptr);
+            const int input = ecrt_slave_config_reg_pdo_entry_pos(sc, off.mapped_input_sync, 0, 0,
+                                                                  domain_, nullptr);
             if (output < 0 || input < 0) {
-                logger_->error("IGH slave {} failed to register 420-byte PDOs.", slave);
+                logger_->error("IGH slave {} failed to register {}-byte PDOs.", slave,
+                               config.message_size);
                 return false;
             }
-            off.fragmented_output = static_cast<unsigned int>(output);
-            off.fragmented_input = static_cast<unsigned int>(input);
+            off.mapped_output = static_cast<unsigned int>(output);
+            off.mapped_input = static_cast<unsigned int>(input);
             continue;
         }
 
@@ -442,7 +573,7 @@ bool EthercatIGHHandle::ConfigureDomainEntries() {
              mapped_pdos_out.data(), EC_WD_ENABLE},
             {3, EC_DIR_INPUT, static_cast<unsigned int>(mapped_pdos_in.size()),
              mapped_pdos_in.data(), EC_WD_DISABLE},
-            {0xff},
+            {0xff, EC_DIR_INVALID, 0, nullptr, EC_WD_DEFAULT},
         };
 
         if (ecrt_slave_config_pdos(sc, EC_END, slave_syncs)) {
@@ -549,24 +680,92 @@ bool EthercatIGHHandle::ConfigureDomainEntries() {
     return true;
 }
 
-void EthercatIGHHandle::ConfigureSlaveConfigs() {
-    // 与 SOEM 路径保持一致：逐个 slave 按各自 PDO 大小建立配置。
-    slave_configs_.clear();
-    slave_configs_.resize(slave_count_);
-    slave_offsets_.clear();
-    slave_offsets_.resize(slave_count_);
-    slave_vendor_ids_.assign(slave_count_, kSlaveVendorId);
-    slave_product_codes_.assign(slave_count_, kSlaveProductCode);
-    for (std::size_t slave = 0; slave < slave_count_; ++slave) {
-        auto& cfg = slave_configs_[slave];
-        ec_slave_info_t slave_info{};
-        if (ecrt_master_get_slave(master_, static_cast<uint16_t>(slave), &slave_info) != 0) {
-            logger_->warn("Failed to query IGH slave {} info; no Bus will be configured.", slave);
-            continue;
+ethercat::PdoSdo EthercatIGHHandle::GatewaySdo(std::uint16_t slave) {
+    ethercat::PdoSdo sdo;
+    sdo.read = [this, slave](std::uint16_t index, std::uint8_t subindex, std::uint8_t size) {
+        std::uint8_t data[4]{};
+        std::size_t actual = 0;
+        std::uint32_t abort_code = 0;
+        const int result = ecrt_master_sdo_upload(master_, slave, index, subindex, data,
+                                                  sizeof(data), &actual, &abort_code);
+        if (result != 0 || abort_code != 0 || actual != size) {
+            logger_->error(
+                "IGH slave {} PDO upload {}:{} failed (size {} expected {}, "
+                "result {}, abort {}).",
+                slave, HexValue(index, 4), static_cast<unsigned>(subindex), actual,
+                static_cast<unsigned>(size), result, HexValue(abort_code, 8));
+            throw std::runtime_error("EthercatIGH invalid PDO SDO response");
         }
+        return static_cast<std::uint32_t>(data[0]) | (static_cast<std::uint32_t>(data[1]) << 8U) |
+               (static_cast<std::uint32_t>(data[2]) << 16U) |
+               (static_cast<std::uint32_t>(data[3]) << 24U);
+    };
+    sdo.write = [this, slave](std::uint16_t index, std::uint8_t subindex, std::uint32_t value,
+                              std::uint8_t size) {
+        if (!DownloadSdo(slave, index, subindex, value, size)) {
+            throw std::runtime_error("EthercatIGH PDO download failed");
+        }
+    };
+    return sdo;
+}
 
+EthercatIGHHandle::SlaveConfig EthercatIGHHandle::ReadGatewayConfig(
+    std::uint16_t slave, ec_slave_info_t info, ethercat::PdoConfiguration& plan) {
+    ec_sync_info_t output{};
+    ec_sync_info_t input{};
+    if (info.sync_count < 4 || ecrt_master_get_sync_manager(master_, slave, 2, &output) != 0 ||
+        ecrt_master_get_sync_manager(master_, slave, 3, &input) != 0 ||
+        output.dir != EC_DIR_OUTPUT || input.dir != EC_DIR_INPUT) {
+        throw std::runtime_error(
+            "EthercatIGH 8CAN requires SM2/SM3. Check SII truncation "
+            "(gateway uses 9244 words, set EC_MAX_SII_SIZE >= 16384).");
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (info.al_state != EC_AL_STATE_PREOP) {
+        if (!running_.load() || std::chrono::steady_clock::now() >= deadline ||
+            ecrt_master_get_slave(master_, slave, &info) != 0) {
+            throw std::runtime_error("EthercatIGH gateway did not reach PRE-OP");
+        }
+        platform::SleepFor(std::chrono::milliseconds(5));
+    }
+
+    const auto layout = plan.Discover(slave, GatewaySdo(slave));
+    ethercat::igh::CheckFmmuSize(layout);
+    logger_->info("IGH slave {} 8CAN domain requires {} bytes per direction.", slave,
+                  layout.total_bytes);
+    return GatewayConfig(layout);
+}
+
+void EthercatIGHHandle::ConfigureSlaveConfigs(ethercat::PdoConfiguration& plan) {
+    std::vector<SlaveConfig> configs(slave_count_);
+    slave_offsets_.assign(slave_count_, {});
+    const bool reconnecting = !slave_vendor_ids_.empty();
+    std::vector<ec_slave_info_t> identities(slave_count_);
+    for (std::size_t slave = 0; slave < slave_count_; ++slave) {
+        auto& info = identities[slave];
+        if (ecrt_master_get_slave(master_, static_cast<uint16_t>(slave), &info) != 0) {
+            throw std::runtime_error("EthercatIGH failed to read slave identity");
+        }
+        if (reconnecting && (slave_vendor_ids_[slave] != info.vendor_id ||
+                             slave_product_codes_[slave] != info.product_code)) {
+            throw std::runtime_error("EthercatIGH slave identity changed during recovery");
+        }
+        if (pdo_requests_.count(static_cast<int>(slave)) != 0 &&
+            !ethercat::Is8CanGateway(info.vendor_id, info.product_code)) {
+            throw std::invalid_argument("EthercatIGH 'slots' requires an 8CAN gateway");
+        }
+    }
+    slave_vendor_ids_.resize(slave_count_);
+    slave_product_codes_.resize(slave_count_);
+    for (std::size_t slave = 0; slave < slave_count_; ++slave) {
+        auto& cfg = configs[slave];
+        const auto& slave_info = identities[slave];
         slave_vendor_ids_[slave] = slave_info.vendor_id;
         slave_product_codes_[slave] = slave_info.product_code;
+        if (ethercat::Is8CanGateway(slave_info.vendor_id, slave_info.product_code)) {
+            cfg = ReadGatewayConfig(static_cast<std::uint16_t>(slave), slave_info, plan);
+            continue;
+        }
 
         const auto output_bytes =
             detect_output_bytes(master_, static_cast<uint16_t>(slave), slave_info.sync_count);
@@ -574,13 +773,15 @@ void EthercatIGHHandle::ConfigureSlaveConfigs() {
                                       ? sizeof(EthercatClassicCanMsg8)
                                       : output_bytes;
         std::size_t input_bytes = 0;
-        if (layout_bytes == sizeof(EthercatCanFdMsg3x10)) {
-            const auto syncs = FindFragmentedPdoSyncs(master_, static_cast<uint16_t>(slave),
-                                                      slave_info.sync_count);
+        if (layout_bytes == sizeof(EthercatClassicCanMsg2V2) ||
+            layout_bytes == sizeof(EthercatClassicCanMsg2) ||
+            layout_bytes == sizeof(EthercatCanFdMsg3x10)) {
+            const auto syncs = FindMatchingPdoSyncs(master_, static_cast<uint16_t>(slave),
+                                                    slave_info.sync_count, layout_bytes);
             if (syncs) {
-                input_bytes = sizeof(EthercatCanFdMsg3x10);
-                slave_offsets_[slave].fragmented_output_sync = syncs->output;
-                slave_offsets_[slave].fragmented_input_sync = syncs->input;
+                input_bytes = layout_bytes;
+                slave_offsets_[slave].mapped_output_sync = syncs->output;
+                slave_offsets_[slave].mapped_input_sync = syncs->input;
             }
         }
         cfg = ClassifyOutputPdoSize(layout_bytes, input_bytes);
@@ -594,7 +795,12 @@ void EthercatIGHHandle::ConfigureSlaveConfigs() {
                 slave, output_bytes);
         }
     }
+    has_gateway_ = std::any_of(identities.begin(), identities.end(), [](const auto& info) {
+        return ethercat::Is8CanGateway(info.vendor_id, info.product_code);
+    });
+    ReplaceSlaveConfigs(std::move(configs));
 }
+
 bool EthercatIGHHandle::ApplyCanTimingSdos() {
     for (const auto& bus : extend_.DeclaredBuses()) {
         if (bus.first < 0 || static_cast<std::size_t>(bus.first) >= slave_count_) {
@@ -602,9 +808,7 @@ bool EthercatIGHHandle::ApplyCanTimingSdos() {
                            slave_count_);
             return false;
         }
-        if (bus.second < 0 || static_cast<std::size_t>(bus.first) >= slave_configs_.size() ||
-            static_cast<std::size_t>(bus.second) >= slave_configs_[bus.first].bus_count ||
-            bus.second >= static_cast<int>(encos::ethercat::kGatewayChannelCount)) {
+        if (!HasBus(bus.first, bus.second)) {
             logger_->error("EthercatIGH slave {} has no CAN channel '{}'", bus.first, bus.second);
             return false;
         }
@@ -629,7 +833,7 @@ bool EthercatIGHHandle::ApplyCanTimingSdos() {
         }
         ec_slave_config_t* sc = slave_config_handles_[slave];
         for (unsigned channel = 0; channel < plan.size(); ++channel) {
-            if (!plan[channel].has_value()) {
+            if (!plan[channel].has_value() || slave_configs_[slave].Slots(channel) == 0) {
                 continue;
             }
             const auto& timing = *plan[channel];
@@ -670,12 +874,11 @@ bool EthercatIGHHandle::DownloadSdo(std::size_t slave, std::uint16_t index, std:
     if (result == 0 && abort_code == 0) {
         return true;
     }
-    char index_text[8];
-    std::snprintf(index_text, sizeof(index_text), "0x%04x", static_cast<unsigned>(index));
     logger_->error(
-        "IGH CAN timing SDO download rejected: slave {} index {} subindex {} "
+        "IGH SDO download rejected: slave {} index {} subindex {} "
         "(result={}, abort={})",
-        slave, index_text, static_cast<unsigned>(subindex), result, abort_code);
+        slave, HexValue(index, 4), static_cast<unsigned>(subindex), result,
+        HexValue(abort_code, 8));
     return false;
 }
 
@@ -745,15 +948,17 @@ bool EthercatIGHHandle::DownloadBusTiming(std::size_t slave, unsigned channel,
 }
 
 bool EthercatIGHHandle::ApplyCanTimingUpdates(const AdapterExtend& extend) {
+    std::unique_lock<std::mutex> lock(release_mutex_, std::try_to_lock);
+    if (!lock || !Ok()) {
+        return false;
+    }
     for (const auto& bus : extend.DeclaredBuses()) {
         if (bus.first < 0 || static_cast<std::size_t>(bus.first) >= slave_count_) {
             logger_->error("EthercatIGH adapter has no slave '{}' ({} present)", bus.first,
                            slave_count_);
             return false;
         }
-        if (bus.second < 0 || static_cast<std::size_t>(bus.first) >= slave_configs_.size() ||
-            static_cast<std::size_t>(bus.second) >= slave_configs_[bus.first].bus_count ||
-            bus.second >= static_cast<int>(encos::ethercat::kGatewayChannelCount)) {
+        if (!HasBus(bus.first, bus.second)) {
             logger_->error("EthercatIGH slave {} has no CAN channel '{}'", bus.first, bus.second);
             return false;
         }
@@ -774,15 +979,17 @@ bool EthercatIGHHandle::ApplyCanTimingUpdates(const AdapterExtend& extend) {
 void EthercatIGHHandle::CheckMasterState() {
     // 仅在状态变化时打日志，避免高频循环刷屏。
     ec_master_state_t state{};
-    ecrt_master_state(master_, &state);
+    if (ecrt_master_state(master_, &state) != 0) {
+        master_state_ = {};
+        return;
+    }
     if (state.slaves_responding != master_state_.slaves_responding) {
         logger_->info("IGH slaves responding changed: {} -> {}", master_state_.slaves_responding,
                       state.slaves_responding);
     }
     if (state.al_states != master_state_.al_states) {
-        logger_->info("IGH AL state changed: 0x{:x} -> 0x{:x}",
-                      static_cast<unsigned int>(master_state_.al_states),
-                      static_cast<unsigned int>(state.al_states));
+        logger_->info("IGH AL state changed: {} -> {}", HexValue(master_state_.al_states, 2),
+                      HexValue(state.al_states, 2));
     }
     if (state.link_up != master_state_.link_up) {
         logger_->info("IGH link state changed: {} -> {}",
@@ -795,7 +1002,10 @@ void EthercatIGHHandle::CheckMasterState() {
 void EthercatIGHHandle::CheckDomainState() {
     // WC 变化通常可用于定位链路抖动或 PDO 映射问题。
     ec_domain_state_t state{};
-    ecrt_domain_state(domain_, &state);
+    if (ecrt_domain_state(domain_, &state) != 0) {
+        domain_state_ = {};
+        return;
+    }
     if (state.working_counter != domain_state_.working_counter) {
         ENCOS_LOG_DEBUG(logger_, "IGH domain WC changed: {} -> {}", domain_state_.working_counter,
                         state.working_counter);
@@ -844,13 +1054,15 @@ void EthercatIGHHandle::CheckSlaveStates() {
             logger_->error("IGH slave {} lost.", slave);
         } else if (!state.operational) {
             if (slave_reached_operational_[slave]) {
-                logger_->error("IGH slave {} State=0x{:02x} ({}) Online={} Operational={}", slave,
-                               al_state, al_state_to_string(al_state), online, operational);
+                logger_->error("IGH slave {} State={} ({}) Online={} Operational={}", slave,
+                               HexValue(al_state, 2), al_state_to_string(al_state), online,
+                               operational);
             } else {
                 logger_->info(
-                    "IGH slave {} initializing: State=0x{:02x} ({}) Online={} "
+                    "IGH slave {} initializing: State={} ({}) Online={} "
                     "Operational={}",
-                    slave, al_state, al_state_to_string(al_state), online, operational);
+                    slave, HexValue(al_state, 2), al_state_to_string(al_state), online,
+                    operational);
             }
         } else {
             logger_->info("IGH slave {} reached OPERATIONAL.", slave);
@@ -860,6 +1072,107 @@ void EthercatIGHHandle::CheckSlaveStates() {
     }
 }
 
+bool EthercatIGHHandle::GatewaysOperational() const {
+    if (!master_state_.link_up || master_state_.slaves_responding != slave_count_) {
+        return false;
+    }
+    for (std::size_t slave = 0; slave < slave_count_; ++slave) {
+        if (!ethercat::Is8CanGateway(slave_vendor_ids_[slave], slave_product_codes_[slave])) {
+            continue;
+        }
+        ec_slave_config_state_t state{};
+        if (ecrt_slave_config_state(slave_config_handles_[slave], &state) != 0 || !state.online ||
+            !state.operational || state.al_state != EC_AL_STATE_OP) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EthercatIGHHandle::WaitForGateway() {
+    // IgH 会在 PRE-OP 逐条重放映射。根据主站周期为每个从站预留足够的邮箱往返时间。
+    auto wake = std::chrono::steady_clock::now();
+    const auto deadline =
+        wake + std::chrono::seconds(10) + cycle_period_ * (20000 * static_cast<int>(slave_count_));
+    ClearOutputs();
+    bool checking = false;
+    std::size_t checked = 0;
+    while (running_.load() && std::chrono::steady_clock::now() < deadline) {
+        if (ecrt_master_receive(master_) != 0 || ecrt_domain_process(domain_) != 0) {
+            return false;
+        }
+        CheckMasterState();
+        CheckDomainState();
+        CheckSlaveStates();
+        const bool operational = GatewaysOperational();
+        if (operational && domain_state_.wc_state == EC_WC_COMPLETE) {
+            if (!checking) {
+                for (const auto& check : gateway_checks_) {
+                    if (ecrt_sdo_request_read(check.request) != 0) {
+                        logger_->error("IGH failed to request gateway PDO readback.");
+                        return false;
+                    }
+                }
+                checking = true;
+            }
+            while (checked < gateway_checks_.size()) {
+                const auto& check = gateway_checks_[checked];
+                const auto state = ecrt_sdo_request_state(check.request);
+                if (state == EC_REQUEST_BUSY) {
+                    break;
+                }
+                const auto& expected = check.expected;
+                const auto* data = ecrt_sdo_request_data(check.request);
+                if (state != EC_REQUEST_SUCCESS || !data ||
+                    ecrt_sdo_request_data_size(check.request) != expected.size ||
+                    (data[0] | (expected.size == 2 ? data[1] << 8 : 0)) != expected.value) {
+                    logger_->error("IGH slave {} PDO changed after activation at {}:{}.",
+                                   check.slave, HexValue(expected.index, 4),
+                                   static_cast<unsigned>(expected.subindex));
+                    return false;
+                }
+                ++checked;
+            }
+        } else if (checking && !operational) {
+            logger_->error("IGH gateway left OP during PDO readback.");
+            return false;
+        }
+        if (ecrt_domain_queue(domain_) != 0 || ecrt_master_send(master_) != 0) {
+            return false;
+        }
+        if (checking && checked == gateway_checks_.size()) {
+            return true;
+        }
+        wake = std::max(wake + cycle_period_, std::chrono::steady_clock::now());
+        platform::SleepUntil(wake);
+    }
+    logger_->error("IGH gateway failed to confirm OP, WKC and active PDO assignment.");
+    return false;
+}
+
+bool EthercatIGHHandle::RecoverGateway() {
+    // 正在执行的在线时序下载仍需主循环交换空帧才能结束，不能阻塞等锁。
+    std::unique_lock<std::mutex> lock(release_mutex_, std::try_to_lock);
+    if (!lock) {
+        return false;
+    }
+    CloseMaster();
+    while (running_.load()) {
+        try {
+            if (Initialize()) {
+                return true;
+            }
+        } catch (const std::exception& error) {
+            logger_->error("IGH gateway rediscovery failed: {}", error.what());
+        }
+        CloseMaster();
+        for (int i = 0; i < 10 && running_.load(); ++i) {
+            platform::SleepFor(std::chrono::milliseconds(100));
+        }
+    }
+    return false;
+}
+
 void EthercatIGHHandle::Stop() {
     running_.store(false);
     in_operational_.store(false);
@@ -867,6 +1180,10 @@ void EthercatIGHHandle::Stop() {
 
 void EthercatIGHHandle::Release() {
     std::lock_guard<std::mutex> lock(release_mutex_);
+    CloseMaster();
+}
+
+void EthercatIGHHandle::CloseMaster() {
     if (master_) {
         ecrt_release_master(master_);
         master_ = nullptr;
@@ -896,10 +1213,9 @@ void EthercatIGHHandle::WriteOutputs(const OutputFrame& packets) {
 
         const auto& packet_buf = packets[slave];
         const auto& off = slave_offsets_[slave];
-        if (config.format == SlaveFormat::CanFd3Bus10Slots) {
-            if (packet_buf.size() == sizeof(EthercatCanFdMsg3x10)) {
-                std::memcpy(domain_pd_ + off.fragmented_output, packet_buf.data(),
-                            sizeof(EthercatCanFdMsg3x10));
+        if (UsesMappedRegion(config)) {
+            if (packet_buf.size() == config.message_size) {
+                std::memcpy(domain_pd_ + off.mapped_output, packet_buf.data(), config.message_size);
             } else {
                 ClearOutput(slave);
             }
@@ -976,11 +1292,10 @@ void EthercatIGHHandle::ClearOutput(std::size_t slave) {
     }
 
     const auto& off = slave_offsets_[slave];
-    const auto format =
-        slave < slave_configs_.size() ? slave_configs_[slave].format : SlaveFormat::None;
-
-    if (format == SlaveFormat::CanFd3Bus10Slots) {
-        std::memset(domain_pd_ + off.fragmented_output, 0, sizeof(EthercatCanFdMsg3x10));
+    const auto& config = slave_configs_[slave];
+    const auto format = config.format;
+    if (UsesMappedRegion(config)) {
+        std::memset(domain_pd_ + off.mapped_output, 0, config.message_size);
         return;
     }
     if (!UsesCanFdSlots(format) && format != SlaveFormat::Glove) {
@@ -1037,8 +1352,8 @@ MotorMessages EthercatIGHHandle::ReadInputs(std::chrono::microseconds period) {
                 }
             }
         }
-        if (config.format == SlaveFormat::CanFd3Bus10Slots) {
-            inputs[slave] = domain_pd_ + off.fragmented_input;
+        if (UsesMappedRegion(config)) {
+            inputs[slave] = domain_pd_ + off.mapped_input;
             continue;
         }
         const std::size_t motor_slots = off.in_motor.size();
@@ -1049,7 +1364,7 @@ MotorMessages EthercatIGHHandle::ReadInputs(std::chrono::microseconds period) {
                 auto& dst = motors[i];
                 const auto& src = off.in_motor[i];
                 if (can_fd) {
-                    std::memcpy(&dst, domain_pd_ + src.id, sizeof(dst.id));
+                    std::memcpy(&dst.id, domain_pd_ + src.id, sizeof(dst.id));
                 } else {
                     dst.id = EC_READ_U32(domain_pd_ + src.id);
                 }
@@ -1099,31 +1414,34 @@ MotorMessages EthercatIGHHandle::ReadInputs(std::chrono::microseconds period) {
 }
 
 void EthercatIGHHandle::Send(const MotorMessage& message) {
-    if (!in_operational_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!Ok()) {
         logger_->error("IGH EtherCAT not operational; dropping Send.");
         return;
     }
 
-    QueueMessage(message);
+    QueueMessage(message, generation);
 }
 
 void EthercatIGHHandle::Send(const MotorMessages& messages) {
-    if (!in_operational_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!Ok()) {
         logger_->error("IGH EtherCAT not operational; dropping Send.");
         return;
     }
 
     // 利用 base 层完成消息分组与帧打包（格式由 ConfigureSlaveConfigs 决定）。
-    QueueMessages(messages);
+    QueueMessages(messages, generation);
 }
 
 void EthercatIGHHandle::SendSynchronized(const MotorMessages& messages) {
-    if (!in_operational_.load()) {
+    const auto generation = TrafficGeneration();
+    if (!Ok()) {
         logger_->error("IGH EtherCAT not operational; dropping synchronized Send.");
         return;
     }
 
-    QueueSynchronizedMessages(messages);
+    QueueSynchronizedMessages(messages, generation);
 }
 
 void EthercatIGHHandle::Loop(std::chrono::microseconds period) {
@@ -1134,23 +1452,39 @@ void EthercatIGHHandle::Loop(std::chrono::microseconds period) {
     // 主循环顺序：
     // receive -> process -> (可选写输出) -> queue -> Send -> decode回调
     auto next_wake = std::chrono::steady_clock::now();
+    bool rediscover = false;
+    unsigned incomplete_cycles = 0;
     while (running_.load()) {
         ENCOS_TRACY_ZONE("EtherCAT::Cycle");
         next_wake += period;
 
         {
             ENCOS_TRACY_ZONE("EtherCAT::ReadProcessData");
-            ecrt_master_receive(master_);
-            ecrt_domain_process(domain_);
+            const auto received = ecrt_master_receive(master_);
+            const auto processed = ecrt_domain_process(domain_);
+            CheckDomainState();
+            CheckMasterState();
+            CheckSlaveStates();
+            if (has_gateway_) {
+                const bool wc_ok = domain_state_.wc_state == EC_WC_COMPLETE;
+                incomplete_cycles = wc_ok ? 0 : incomplete_cycles + 1;
+                rediscover = rediscover || received != 0 || processed != 0 ||
+                             !GatewaysOperational() || incomplete_cycles >= 3;
+                if (rediscover || !wc_ok) {
+                    if (in_operational_.exchange(false)) {
+                        ResetTraffic();
+                    }
+                } else if (!in_operational_.load()) {
+                    ResetTraffic();
+                    in_operational_.store(running_.load());
+                }
+            }
         }
-        CheckDomainState();
-        CheckMasterState();
-        CheckSlaveStates();
 
         {
             ENCOS_TRACY_ZONE("EtherCAT::BuildFrame");
             OutputFrame frame;
-            if (PrepareNextFrame(frame)) {
+            if (Ok() && PrepareNextFrame(frame)) {
                 WriteOutputs(frame);
             } else {
                 ClearOutputs();
@@ -1159,11 +1493,22 @@ void EthercatIGHHandle::Loop(std::chrono::microseconds period) {
 
         {
             ENCOS_TRACY_ZONE("EtherCAT::WriteProcessData");
-            ecrt_domain_queue(domain_);
-            ecrt_master_send(master_);
+            const auto queued = ecrt_domain_queue(domain_);
+            const auto sent = ecrt_master_send(master_);
+            if (has_gateway_ && (queued != 0 || sent != 0)) {
+                in_operational_.store(false);
+                ResetTraffic();
+                rediscover = true;
+            }
         }
 
-        {
+        if (rediscover && RecoverGateway()) {
+            rediscover = false;
+            incomplete_cycles = 0;
+            next_wake = std::chrono::steady_clock::now();
+            continue;
+        }
+        if (Ok()) {
             ENCOS_TRACY_ZONE("EtherCAT::MessageCallback");
             auto cb = CopyReceiveCallback();
             if (cb) {

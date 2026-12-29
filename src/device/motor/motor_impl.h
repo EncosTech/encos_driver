@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -62,6 +63,10 @@ struct Motor::Impl {
     std::function<void()> test_on_waiter_checker;
     std::function<void()> test_on_waiter_writer;
     std::function<void()> test_on_waiters_cancelled;
+    void ExpireStatusLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::milliseconds state_timeout{0};
+    void ClearStatusLocked();
+    std::chrono::steady_clock::time_point last_status_update{};
     platform::Mutex status_mutex;
     std::optional<MotorStatus> status;
     int status_life_cycle = std::numeric_limits<int>::max();

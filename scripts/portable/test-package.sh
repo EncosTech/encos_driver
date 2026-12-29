@@ -2,9 +2,14 @@
 # SPDX-FileCopyrightText: 2026 Encos
 # SPDX-License-Identifier: MIT
 set -euo pipefail
-packages=${1:?Usage: test-package.sh CANDIDATE_DIRECTORY [deb|rpm|tgz]}
+packages=${1:?Usage: test-package.sh CANDIDATE_DIRECTORY [deb|rpm|tgz] [JOY_CANDIDATE_DIRECTORY]}
 format=${2:-deb}
 packages=$(cd "$packages" && pwd)
+joy_candidates=${3:-}
+if [[ -n $joy_candidates ]]; then
+    [[ $format == deb ]]
+    joy_candidates=$(cd "$joy_candidates" && pwd)
+fi
 machine=$(uname -m)
 case "$machine" in x86_64) arch=amd64;; aarch64) arch=arm64;; *) exit 1;; esac
 (cd "$packages" && sha256sum -c "SHA256SUMS-${arch}")
@@ -57,6 +62,8 @@ fi
 (cd "$prefix" && sha256sum -c share/doc/libencosdriver/PAYLOAD.sha256)
 grep -Fxq 'SUBSYSTEM=="ptp", KERNEL=="ptp[0-9]*", MODE="0644"' "$prefix/lib/udev/rules.d/70-encos-ptp.rules"
 if [[ $format != tgz ]] && command -v getcap >/dev/null; then
+    network="$prefix/lib/encosPlugins/EthernetNetworkHelperExecutable"
+    [[ $(getcap "$network") == "$network cap_net_admin=ep" ]]
     clock="$prefix/libexec/encos/EthernetPinClockExecutable"
     [[ $(getcap "$clock") == "$clock cap_net_admin,cap_net_raw=ep" ]]
 fi
@@ -64,7 +71,26 @@ fi
 [[ -s $prefix/share/doc/libencosdriver/dependency-versions.txt ]]
 [[ -s $prefix/share/doc/libencosdriver/source-sha256sums.txt ]]
 [[ -f $prefix/share/doc/libencosdriver/relink/ethernet/relink.py ]]
-LD_LIBRARY_PATH="$prefix/lib" "$work/bin/encos-portable-smoke" "$prefix/lib/encosPlugins" 'EthercatIGH,Ethernet'
+LD_LIBRARY_PATH="$prefix/lib" "$work/bin/encos-portable-smoke" "$prefix/lib/encosPlugins" 'EthercatIGH,Ethernet,EthernetUdp'
+if [[ -n $joy_candidates ]]; then
+    (cd "$joy_candidates" && sha256sum -c "SHA256SUMS-$arch")
+    version=$(dpkg-deb -f "${package[0]}" Version)
+    joy_deb="$joy_candidates/libencosdriver-plugin-joy_${version}_${arch}.deb"
+    joy_plugin="$prefix/lib/encosPlugins/libJoyDevice.so"
+    [[ $(dpkg-deb -f "$joy_deb" Package) == libencosdriver-plugin-joy ]]
+    [[ $(dpkg-deb -f "$joy_deb" Version) == "$version" ]]
+    [[ $(dpkg-deb -f "$joy_deb" Architecture) == "$arch" ]]
+    [[ $(dpkg-deb -f "$joy_deb" Depends) == "libencosdriver (= $version)" ]]
+    [[ ! -e "$joy_plugin" ]]
+    "${as_root[@]}" dpkg --path-include='/usr/share/doc/*' -i "$joy_deb"
+    [[ -s "$prefix/share/doc/libencosdriver-plugin-joy/copyright" ]]
+    tar -xOf "$joy_candidates/joy-verification-$arch.tar.gz" joy_protocol_test > "$work/joy_protocol_test"
+    chmod +x "$work/joy_protocol_test"
+    LD_LIBRARY_PATH="$prefix/lib" "$work/joy_protocol_test" "$joy_plugin" "$prefix/lib/encosPlugins"
+    "${as_root[@]}" dpkg --purge libencosdriver-plugin-joy
+    [[ ! -e "$joy_plugin" ]]
+    [[ ! -e "$prefix/share/doc/libencosdriver-plugin-joy/copyright" ]]
+fi
 # 记录包拥有的普通文件及符号链接，卸载后逐项确认清理完成。
 case "$format" in
     deb) dpkg-query -L libencosdriver > "$work/installed-paths" ;;
@@ -83,16 +109,16 @@ fi
 if command -v cmake >/dev/null && command -v c++ >/dev/null; then
     cmake -S "$work" -B "$work/consumer" -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$work/consumer" -j2
-    LD_LIBRARY_PATH="$prefix/lib" "$work/consumer/encos-portable-smoke" "$prefix/lib/encosPlugins" 'EthercatIGH,Ethernet'
+    LD_LIBRARY_PATH="$prefix/lib" "$work/consumer/encos-portable-smoke" "$prefix/lib/encosPlugins" 'EthercatIGH,Ethernet,EthernetUdp'
 fi
 # 在没有驱动共享库的目录中，以普通用户执行带 capability 的 broker。
 if [[ ${ENCOS_REQUIRE_CAPABILITY_TEST:-0} == 1 ]]; then
     command -v setcap >/dev/null
     command -v runuser >/dev/null
     chmod 755 "$work"
-    for helper in CanFdBrokerExecutable EthercatFdBrokerExecutable EthernetXdpBrokerExecutable; do
+    for helper in CanFdBrokerExecutable EthercatFdBrokerExecutable EthernetXdpBrokerExecutable EthernetNetworkHelperExecutable; do
         expected_status=1
-        if [[ $helper == EthernetXdpBrokerExecutable ]]; then expected_status=2; fi
+        if [[ $helper == EthernetXdpBrokerExecutable || $helper == EthernetNetworkHelperExecutable ]]; then expected_status=2; fi
         "${as_root[@]}" install -m755 "$prefix/lib/encosPlugins/$helper" "$work/$helper"
         "${as_root[@]}" setcap cap_net_raw=ep "$work/$helper"
         status=0

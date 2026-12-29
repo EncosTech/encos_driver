@@ -21,6 +21,8 @@ struct BaseAdapter::Impl {
 
     struct PinDispatch;
     std::shared_ptr<PinDispatch> pin_dispatch;
+    std::function<std::optional<std::size_t>(int, int)> pdo_bus_validator;
+    std::chrono::microseconds pdo_cycle_period{};
 
     mutable platform::Mutex statistics_mutex;
     std::optional<AdapterStatistics> statistics;

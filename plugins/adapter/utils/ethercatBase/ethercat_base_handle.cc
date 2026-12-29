@@ -68,24 +68,15 @@ struct PacketTraits<EthercatClassicCanMsg2> {
 };
 
 template <>
+struct PacketTraits<EthercatClassicCanMsg2V2> : PacketTraits<EthercatClassicCanMsg2> {
+    static constexpr bool kHasMotorNum = false;
+};
+
+template <>
 struct PacketTraits<EthercatClassicCanMsg8> {
     static constexpr std::size_t kBusCount = 8;
     static constexpr std::size_t kMotorsPerBus = 3;
     static constexpr bool kHasMotorNum = true;
-};
-
-template <>
-struct PacketTraits<EthercatCanFdMsg8> {
-    static constexpr std::size_t kBusCount = 8;
-    static constexpr std::size_t kMotorsPerBus = 8;
-    static constexpr bool kHasMotorNum = false;
-};
-
-template <>
-struct PacketTraits<EthercatCanFdMsg8x10> {
-    static constexpr std::size_t kBusCount = 8;
-    static constexpr std::size_t kMotorsPerBus = 10;
-    static constexpr bool kHasMotorNum = false;
 };
 
 template <>
@@ -135,18 +126,23 @@ bool IsCanFdContinuation(const EthercatCanSlot& slot) {
 }
 
 std::size_t InsertCanFdSlots(EthercatOutputBuffer& buffer, std::size_t message_size,
-                             uint16_t bus_idx, std::size_t slots_per_bus, const MotorPackMsg& data,
-                             std::size_t first_fragment, std::size_t fragment_count) {
+                             std::size_t first_slot, std::size_t slots_per_bus,
+                             const MotorPackMsg& data, std::size_t first_fragment,
+                             std::size_t fragment_count) {
     if (buffer.empty()) {
         buffer.reset(message_size);
     }
-    auto* begin = reinterpret_cast<EthercatCanSlot*>(buffer.data()) + bus_idx * slots_per_bus;
+    auto* begin = reinterpret_cast<EthercatCanSlot*>(buffer.data()) + first_slot;
     auto* end = begin + slots_per_bus;
     auto* target = std::find_if(begin, end, [](const auto& slot) {
         return slot.len == 0;
     });
-    const auto inserted =
-        std::min(fragment_count - first_fragment, static_cast<std::size_t>(end - target));
+    const auto available = static_cast<std::size_t>(end - target);
+    // 下行最多跨两个连续 PDO。尾部空间不足时，将整帧推迟到下一周期再开始。
+    if (first_fragment == 0 && fragment_count > available + slots_per_bus) {
+        return 0;
+    }
+    const auto inserted = std::min(fragment_count - first_fragment, available);
     for (std::size_t i = 0; i < inserted; ++i) {
         auto& slot = target[i];
         const auto fragment = first_fragment + i;
@@ -231,6 +227,7 @@ std::optional<std::size_t> ComputeEthercatIoMapUpperBound(const ecx_contextt& co
     bool has_pdo = false;
     for (int slave = 1; slave <= context.slavecount; ++slave) {
         const auto& descriptor = context.slavelist[slave];
+        const bool gateway = ethercat::Is8CanGateway(descriptor.eep_man, descriptor.eep_id);
         bool has_outputs = false;
         bool has_inputs = false;
 
@@ -244,7 +241,11 @@ std::optional<std::size_t> ComputeEthercatIoMapUpperBound(const ecx_contextt& co
             if (type != 3U && type != 4U) {
                 continue;
             }
-            const auto length = static_cast<std::size_t>(descriptor.SM[sm].SMlength);
+            auto length = static_cast<std::size_t>(etohs(descriptor.SM[sm].SMlength));
+            // SOEM 读取 CoE 后才更新 SM 长度，SII 中的默认值可能小于实际布局。
+            if (gateway && (sm == 2 || sm == 3)) {
+                length = std::max(length, kEthercatMaxMessageSize);
+            }
             if (length == 0) {
                 logger->error("Zero-length PDO Sync Manager {} at slave {}.", sm, slave);
                 return std::nullopt;
@@ -293,10 +294,15 @@ void EthercatBaseHandle::SetReceiveCallback(ReceiveCallback callback) {
 }
 
 EthercatBaseHandle::SlaveConfig EthercatBaseHandle::ClassifyOutputPdoSize(
-    std::size_t output_pdo_size, std::size_t input_pdo_size) {
+    std::size_t output_pdo_size, std::optional<std::size_t> input_pdo_size) {
     SlaveConfig config;
     config.message_size = output_pdo_size;
-    if (output_pdo_size == sizeof(EthercatClassicCanMsg2)) {
+    if (output_pdo_size == sizeof(EthercatClassicCanMsg2V2) && input_pdo_size == output_pdo_size) {
+        config.format = SlaveFormat::ClassicCan2BusV2;
+        config.bus_count = PacketTraits<EthercatClassicCanMsg2V2>::kBusCount;
+        config.motors_per_bus = PacketTraits<EthercatClassicCanMsg2V2>::kMotorsPerBus;
+    } else if (output_pdo_size == sizeof(EthercatClassicCanMsg2) &&
+               (!input_pdo_size || input_pdo_size == output_pdo_size)) {
         config.format = SlaveFormat::ClassicCan2Bus;
         config.bus_count = PacketTraits<EthercatClassicCanMsg2>::kBusCount;
         config.motors_per_bus = PacketTraits<EthercatClassicCanMsg2>::kMotorsPerBus;
@@ -304,14 +310,6 @@ EthercatBaseHandle::SlaveConfig EthercatBaseHandle::ClassifyOutputPdoSize(
         config.format = SlaveFormat::ClassicCan8Bus;
         config.bus_count = PacketTraits<EthercatClassicCanMsg8>::kBusCount;
         config.motors_per_bus = PacketTraits<EthercatClassicCanMsg8>::kMotorsPerBus;
-    } else if (output_pdo_size == sizeof(EthercatCanFdMsg8)) {
-        config.format = SlaveFormat::CanFd8Bus;
-        config.bus_count = PacketTraits<EthercatCanFdMsg8>::kBusCount;
-        config.motors_per_bus = PacketTraits<EthercatCanFdMsg8>::kMotorsPerBus;
-    } else if (output_pdo_size == sizeof(EthercatCanFdMsg8x10)) {
-        config.format = SlaveFormat::CanFd8Bus10Slots;
-        config.bus_count = PacketTraits<EthercatCanFdMsg8x10>::kBusCount;
-        config.motors_per_bus = PacketTraits<EthercatCanFdMsg8x10>::kMotorsPerBus;
     } else if (output_pdo_size == sizeof(EthercatCanFdMsg3)) {
         config.format = SlaveFormat::CanFd3Bus;
         config.bus_count = PacketTraits<EthercatCanFdMsg3>::kBusCount;
@@ -329,51 +327,105 @@ EthercatBaseHandle::SlaveConfig EthercatBaseHandle::ClassifyOutputPdoSize(
     return config;
 }
 
+EthercatBaseHandle::SlaveConfig EthercatBaseHandle::GatewayConfig(
+    const ethercat::PdoLayout& layout) {
+    if (!layout.total_bytes ||
+        layout != ethercat::MakePdoLayout(layout.slots, layout.uses_blocks)) {
+        throw std::invalid_argument("Inconsistent 8CAN PDO offsets or length");
+    }
+    return {SlaveFormat::Gateway8Can, layout.slots.size(), 0, layout.total_bytes, layout};
+}
+
 bool EthercatBaseHandle::HasSupportedPdo(const SlaveConfig& config) {
-    return config.format != SlaveFormat::None && config.bus_count != 0;
+    return config.format != SlaveFormat::None && config.bus_count != 0 && config.message_size != 0;
 }
 
 bool EthercatBaseHandle::UsesCanFdSlots(SlaveFormat format) {
     return format == SlaveFormat::CanFd3Bus || format == SlaveFormat::CanFd3Bus10Slots ||
-           format == SlaveFormat::CanFd8Bus || format == SlaveFormat::CanFd8Bus10Slots;
+           format == SlaveFormat::Gateway8Can;
 }
 
 std::vector<int> EthercatBaseHandle::GetBusSizes() const {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
     std::vector<int> bus_sizes;
     for (const auto& config : slave_configs_) {
-        bus_sizes.push_back(static_cast<int>(config.bus_count));
+        int count = 0;
+        for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
+            count += config.Slots(bus) != 0;
+        }
+        bus_sizes.push_back(count);
     }
     return bus_sizes;
 }
 
-void EthercatBaseHandle::QueueMessage(const MotorMessage& message) {
+std::vector<int> EthercatBaseHandle::GetBusIndices() const {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
+    std::vector<int> indices;
+    for (std::size_t slave = 0; slave < slave_configs_.size(); ++slave) {
+        const auto& config = slave_configs_[slave];
+        for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
+            if (config.Slots(bus) != 0) {
+                indices.push_back(static_cast<int>((slave << 16) | bus));
+            }
+        }
+    }
+    return indices;
+}
+
+bool EthercatBaseHandle::HasBus(int slave, int bus) const {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
+    if (slave < 0 || static_cast<std::size_t>(slave) >= slave_configs_.size() || bus < 0) {
+        return false;
+    }
+    return slave_configs_[slave].Slots(bus) != 0;
+}
+
+std::optional<std::size_t> EthercatBaseHandle::GatewayScanLimit(int slave, int bus) const {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
+    if (slave < 0 || static_cast<std::size_t>(slave) >= slave_configs_.size() ||
+        !slave_configs_[slave].layout) {
+        return std::nullopt;
+    }
+    return slave_configs_[slave].Slots(bus);
+}
+
+void EthercatBaseHandle::ReplaceSlaveConfigs(std::vector<SlaveConfig> configs) {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
+    slave_configs_ = std::move(configs);
+    ResetTrafficLocked();
+}
+
+void EthercatBaseHandle::ResetTraffic() {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
+    ResetTrafficLocked();
+}
+
+void EthercatBaseHandle::ResetTrafficLocked() {
+    ++traffic_generation_;
+    send_frames_.clear();
+    bus_generations_.clear();
+    ResetInputFragments();
+}
+
+void EthercatBaseHandle::QueueMessage(const MotorMessage& message, std::uint64_t generation) {
     ENCOS_TRACY_ZONE("EtherCAT::QueueMessage");
-    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
-    PackBatchIntoSegmentsLocked({message}, false);
+    QueueBatch({message}, generation, false);
 }
 
-void EthercatBaseHandle::QueueMessages(const MotorMessages& messages) {
-    if (messages.empty()) {
-        return;
-    }
-
+void EthercatBaseHandle::QueueMessages(const MotorMessages& messages, std::uint64_t generation) {
     ENCOS_TRACY_ZONE("EtherCAT::QueueMessages");
-    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
-    PackBatchIntoSegmentsLocked(messages, false);
+    QueueBatch(messages, generation, false);
 }
 
-void EthercatBaseHandle::QueueSynchronizedMessages(const MotorMessages& messages) {
-    if (messages.empty()) {
-        return;
-    }
-
+void EthercatBaseHandle::QueueSynchronizedMessages(const MotorMessages& messages,
+                                                   std::uint64_t generation) {
     ENCOS_TRACY_ZONE("EtherCAT::QueueSynchronizedMessages");
-    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
-    PackBatchIntoSegmentsLocked(messages, true);
+    QueueBatch(messages, generation, true);
 }
 
 std::vector<EthercatBaseHandle::OutputFrame> EthercatBaseHandle::PackMessages(
     const MotorMessages& messages, std::size_t slave_count) const {
+    platform::LockGuard<decltype(send_mutex_)> lock(send_mutex_);
     std::deque<QueuedFrame> queue;
     PackMessagesIntoQueue(messages, slave_count, queue);
     std::vector<OutputFrame> frames;
@@ -384,49 +436,40 @@ std::vector<EthercatBaseHandle::OutputFrame> EthercatBaseHandle::PackMessages(
     return frames;
 }
 
-void EthercatBaseHandle::PackMessagesIntoQueue(
-    const MotorMessages& messages, std::size_t slave_count, std::deque<QueuedFrame>& send_queue,
-    const std::unordered_map<int, std::size_t>* bus_generations) const {
-    if (slave_count == 0) {
-        return;
-    }
-
+void EthercatBaseHandle::PackMessagesIntoQueue(const MotorMessages& messages,
+                                               std::size_t slave_count,
+                                               std::deque<QueuedFrame>& send_queue,
+                                               std::unordered_set<int>* synchronized_buses) const {
     for (const auto& msg : messages) {
         const int encoded = msg.bus_idx;
-        const uint16_t slave_idx = static_cast<uint16_t>((encoded >> 16) + 1);
-        const uint16_t bus_idx = static_cast<uint16_t>(encoded & 0xFFFF);
-        if (slave_idx == 0 || static_cast<std::size_t>(slave_idx) > slave_count) {
-            logger_->warn("Ignoring message for invalid slave index {}",
-                          static_cast<int>(slave_idx));
+        const auto slave = static_cast<std::size_t>(encoded) >> 16;
+        const auto bus_idx = static_cast<uint16_t>(encoded & 0xFFFF);
+        if (slave >= slave_count || slave >= slave_configs_.size()) {
+            logger_->warn("Ignoring message for invalid EtherCAT bus index {}", encoded);
             continue;
         }
 
-        const auto& config = slave_configs_[static_cast<std::size_t>(slave_idx - 1)];
-        if (config.bus_count == 0) {
-            logger_->warn("Ignoring message for slave {} with unsupported format",
-                          static_cast<int>(slave_idx));
-            continue;
-        }
-        if (bus_idx >= config.bus_count) {
-            logger_->warn("Ignoring message for slave {} bus {} (max {})",
-                          static_cast<int>(slave_idx), static_cast<int>(bus_idx),
-                          config.bus_count - 1);
-            continue;
-        }
-        if (config.motors_per_bus == 0) {
-            logger_->warn("Ignoring message for slave {} with zero slot capacity",
-                          static_cast<int>(slave_idx));
+        const auto& config = slave_configs_[slave];
+        const auto capacity = config.Slots(bus_idx);
+        if (capacity == 0) {
+            logger_->warn("Ignoring message for disabled or unknown EtherCAT bus {}:{}", slave,
+                          bus_idx);
             continue;
         }
 
         const bool can_fd = UsesCanFdSlots(config.format);
-        const bool legacy_short_slots = config.format != SlaveFormat::CanFd3Bus10Slots;
+        const auto slot_count = can_fd ? SlotsForPayload(msg.data.len) : 1;
         if (can_fd) {
-            if (!IsValidCanFdPdoOutput(msg.data, legacy_short_slots)) {
+            if (!IsValidCanFdPdoOutput(msg.data, config.LegacyShortSlots())) {
                 logger_->error(
                     "Invalid CAN frame for EtherCAT fragmented PDO: ID {}, flags {}, length {}",
                     msg.data.id, static_cast<unsigned>(msg.data.frame_flags),
                     static_cast<unsigned>(msg.data.len));
+                continue;
+            }
+            if (slot_count > 2 * capacity) {
+                logger_->error("EtherCAT bus {}:{} cannot send {} slots in two PDOs of {} slots",
+                               slave, bus_idx, slot_count, capacity);
                 continue;
             }
         } else if (msg.data.len > kSlotPayloadSize) {
@@ -435,24 +478,21 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
             continue;
         }
 
-        const auto slave = static_cast<std::size_t>(slave_idx - 1);
-        const auto generation = [bus_generations, encoded]() {
-            if (bus_generations == nullptr) {
-                return std::size_t{0};
-            }
-            const auto found = bus_generations->find(encoded);
-            return found == bus_generations->end() ? std::size_t{0} : found->second;
-        }();
-        const auto slot_count = can_fd ? SlotsForPayload(msg.data.len) : 1;
+        const auto current = bus_generations_.find(encoded);
+        const auto generation = current == bus_generations_.end() ? 0 : current->second;
         std::size_t next_slot = 0;
         const auto try_insert = [&](OutputFrame& frame) -> std::size_t {
             if (can_fd) {
-                return InsertCanFdSlots(frame[slave], config.message_size, bus_idx,
-                                        config.motors_per_bus, msg.data, next_slot, slot_count);
+                return InsertCanFdSlots(frame[slave], config.message_size,
+                                        config.FirstSlot(bus_idx), capacity, msg.data, next_slot,
+                                        slot_count);
             }
             switch (config.format) {
                 case SlaveFormat::ClassicCan2Bus:
                     return TryInsertMessageIntoFrame<EthercatClassicCanMsg2>(
+                        frame, slave, bus_idx, msg, config.message_size);
+                case SlaveFormat::ClassicCan2BusV2:
+                    return TryInsertMessageIntoFrame<EthercatClassicCanMsg2V2>(
                         frame, slave, bus_idx, msg, config.message_size);
                 case SlaveFormat::ClassicCan8Bus:
                     return TryInsertMessageIntoFrame<EthercatClassicCanMsg8>(
@@ -468,11 +508,15 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
 
         const auto fill_frame = [&](QueuedFrame& queued) {
             const auto inserted = try_insert(queued.frame);
-            next_slot += inserted;
-            if (inserted != 0 && bus_generations != nullptr) {
-                queued.bus_generations.emplace(encoded, generation);
+            if (inserted == 0) {
+                return false;
             }
-            return inserted != 0;
+            next_slot += inserted;
+            if (synchronized_buses != nullptr) {
+                queued.bus_generations.emplace(encoded, generation);
+                synchronized_buses->insert(encoded);
+            }
+            return true;
         };
 
         auto first = send_queue.begin();
@@ -485,7 +529,7 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
                         return false;
                     }
                     const auto* slots = reinterpret_cast<const EthercatCanSlot*>(buffer.data());
-                    return slots[bus_idx * config.motors_per_bus].len != 0;
+                    return slots[config.FirstSlot(bus_idx)].len != 0;
                 });
             if (last != send_queue.rend()) {
                 first = std::prev(last.base());
@@ -494,53 +538,25 @@ void EthercatBaseHandle::PackMessagesIntoQueue(
         for (auto it = first; it != send_queue.end() && next_slot < slot_count; ++it) {
             auto& queued = *it;
             const auto found = queued.bus_generations.find(encoded);
-            if (bus_generations != nullptr && found != queued.bus_generations.end() &&
+            if (synchronized_buses != nullptr && found != queued.bus_generations.end() &&
                 found->second != generation) {
                 continue;
             }
             fill_frame(queued);
         }
 
-        if (next_slot < slot_count) {
-            // 每条 CAN FD 帧至多占 8 个槽，剩余分片可放入一份新的 PDO。
+        while (next_slot < slot_count) {
             QueuedFrame queued;
             queued.frame.resize(slave_count);
             if (!fill_frame(queued)) {
-                logger_->warn("Failed to Pack message for slave {} bus {}",
-                              static_cast<int>(slave_idx), static_cast<int>(bus_idx));
-                continue;
+                logger_->warn("Failed to pack message for EtherCAT bus {}:{}", slave, bus_idx);
+                break;
             }
             send_queue.push_back(std::move(queued));
         }
     }
 }
 
-std::unordered_set<int> EthercatBaseHandle::CollectPackableBuses(const MotorMessages& messages,
-                                                                 std::size_t slave_count) const {
-    std::unordered_set<int> buses;
-    for (const auto& message : messages) {
-        const int encoded = message.bus_idx;
-        const uint16_t slave_idx = static_cast<uint16_t>((encoded >> 16) + 1);
-        const uint16_t bus_idx = static_cast<uint16_t>(encoded & 0xFFFF);
-        if (slave_idx == 0 || static_cast<std::size_t>(slave_idx) > slave_count) {
-            continue;
-        }
-        const auto& config = slave_configs_[static_cast<std::size_t>(slave_idx - 1)];
-        if (config.bus_count == 0 || bus_idx >= config.bus_count || config.motors_per_bus == 0) {
-            continue;
-        }
-        if (UsesCanFdSlots(config.format)) {
-            if (!IsValidCanFdPdoOutput(message.data,
-                                       config.format != SlaveFormat::CanFd3Bus10Slots)) {
-                continue;
-            }
-        } else if (message.data.len > kSlotPayloadSize) {
-            continue;
-        }
-        buses.insert(encoded);
-    }
-    return buses;
-}
 MotorMessages EthercatBaseHandle::DecodeInputs(const std::vector<const uint8_t*>& inputs,
                                                std::size_t slave_count,
                                                std::chrono::microseconds cycle_period,
@@ -554,7 +570,7 @@ MotorMessages EthercatBaseHandle::DecodeInputs(const std::vector<const uint8_t*>
 
         const auto& config = slave_configs_[slave];
         const auto* input = slave < inputs.size() ? inputs[slave] : nullptr;
-        if (!input || config.bus_count == 0 || config.format == SlaveFormat::None) {
+        if (!input || !HasSupportedPdo(config)) {
             if (slave < input_fragments_.size()) {
                 for (auto& groups : input_fragments_[slave]) {
                     groups = {};
@@ -568,13 +584,15 @@ MotorMessages EthercatBaseHandle::DecodeInputs(const std::vector<const uint8_t*>
             case SlaveFormat::ClassicCan2Bus:
                 DecodePacketInputs<EthercatClassicCanMsg2>(input, bus_count, slave, result);
                 break;
+            case SlaveFormat::ClassicCan2BusV2:
+                DecodePacketInputs<EthercatClassicCanMsg2V2>(input, bus_count, slave, result);
+                break;
             case SlaveFormat::ClassicCan8Bus:
                 DecodePacketInputs<EthercatClassicCanMsg8>(input, bus_count, slave, result);
                 break;
-            case SlaveFormat::CanFd8Bus:
-            case SlaveFormat::CanFd8Bus10Slots:
             case SlaveFormat::CanFd3Bus:
             case SlaveFormat::CanFd3Bus10Slots:
+            case SlaveFormat::Gateway8Can:
                 DecodeFragmentedInputs(input, slave, cycle_period, now, result);
                 break;
             case SlaveFormat::Glove:
@@ -600,20 +618,27 @@ void EthercatBaseHandle::DecodeFragmentedInputs(const uint8_t* input, std::size_
     if (slave_fragments.size() != config.bus_count) {
         slave_fragments.resize(config.bus_count);
     }
-    const bool legacy_short_slots = config.format != SlaveFormat::CanFd3Bus10Slots;
+    const bool legacy_short_slots = config.LegacyShortSlots();
     const auto* slots = reinterpret_cast<const EthercatCanSlot*>(input);
     for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
+        const auto capacity = config.Slots(bus);
+        if (capacity == 0) {
+            continue;
+        }
         auto& groups = slave_fragments[bus];
         for (auto& group : groups) {
-            if (group.from_previous_pdo || now >= group.deadline) {
+            if (group.remaining_pdos == 0 || now >= group.deadline ||
+                group.previous_received == group.received) {
                 group.received = 0;
+            } else {
+                --group.remaining_pdos;
+                group.previous_received = group.received;
             }
-            group.from_previous_pdo = group.received != 0;
         }
 
         const auto bus_idx = static_cast<int>((slave << 16) | bus);
-        for (std::size_t i = 0; i < config.motors_per_bus; ++i) {
-            const auto& slot = slots[bus * config.motors_per_bus + i];
+        for (std::size_t i = 0; i < capacity; ++i) {
+            const auto& slot = slots[config.FirstSlot(bus) + i];
             const auto flags = SanitizeCanFrameFlags(slot.frame_flags);
             const auto id = ReadSlotId(slot);
             if (slot.len == 0 || ((!legacy_short_slots || slot.len > kSlotPayloadSize) &&
@@ -657,7 +682,10 @@ void EthercatBaseHandle::DecodeFragmentedInputs(const uint8_t* input, std::size_
                         continue;
                     }
                 }
-                *group = {{id, flags, slot.len, {}}, now + 2 * cycle_period, 0, false};
+                // 首片可能位于末槽。余片能放进下一份 PDO 时沿用原来的两周期窗口。
+                const auto remaining_pdos = (count - 1 + capacity - 1) / capacity;
+                const auto lifetime = cycle_period * static_cast<int>(1 + remaining_pdos);
+                *group = {{id, flags, slot.len, {}}, now + lifetime, 0, 0, remaining_pdos};
             } else if (group == groups.end()) {
                 continue;
             }
@@ -691,9 +719,9 @@ void EthercatBaseHandle::ResetInputFragments() {
     }
 }
 
-void EthercatBaseHandle::TrimSendQueueLocked() {
+std::size_t EthercatBaseHandle::TrimSendQueueLocked() {
     if (send_frames_.size() <= kSendQueueHighLoadThreshold) {
-        return;
+        return 0;
     }
 
     const auto& newest = send_frames_.back();
@@ -709,13 +737,17 @@ void EthercatBaseHandle::TrimSendQueueLocked() {
         const auto* newest_slots = reinterpret_cast<const EthercatCanSlot*>(newest_buffer.data());
         auto* previous_slots = reinterpret_cast<EthercatCanSlot*>(previous_buffer.data());
         for (std::size_t bus = 0; bus < config.bus_count; ++bus) {
-            const auto offset = bus * config.motors_per_bus;
+            const auto capacity = config.Slots(bus);
+            if (capacity == 0) {
+                continue;
+            }
+            const auto offset = config.FirstSlot(bus);
             keep_previous |= !newest_buffer.empty() && IsCanFdContinuation(newest_slots[offset]);
             if (previous_buffer.empty()) {
                 continue;
             }
             auto* begin = previous_slots + offset;
-            auto* end = begin + config.motors_per_bus;
+            auto* end = begin + capacity;
             const auto first_complete = std::find_if_not(begin, end, IsCanFdContinuation);
             if (first_complete != begin) {
                 // 裁剪掉了这些分片的首片，移除残片并保持剩余槽位连续。
@@ -731,27 +763,35 @@ void EthercatBaseHandle::TrimSendQueueLocked() {
     const auto keep = std::prev(send_frames_.end(), keep_previous ? 2 : 1);
     const auto discarded_frame_count = std::distance(send_frames_.begin(), keep);
     send_frames_.erase(send_frames_.begin(), keep);
-    if (!send_queue_warnings_suppressed_) {
-        logger_->warn("EtherCAT Send Queue high load: discarded {} pending EC frames",
-                      discarded_frame_count);
-    }
+    return static_cast<std::size_t>(discarded_frame_count);
 }
 
 void EthercatBaseHandle::SetSendQueueWarningsSuppressed(bool suppressed) {
     send_queue_warnings_suppressed_ = suppressed;
 }
 
-void EthercatBaseHandle::PackBatchIntoSegmentsLocked(const MotorMessages& messages,
-                                                     bool synchronized) {
-    const auto slave_count = slave_configs_.size();
-    PackMessagesIntoQueue(messages, slave_count, send_frames_,
-                          synchronized ? &bus_generations_ : nullptr);
-    if (synchronized) {
-        for (const int bus : CollectPackableBuses(messages, slave_count)) {
-            ++bus_generations_[bus];
-        }
+void EthercatBaseHandle::QueueBatch(const MotorMessages& messages, std::uint64_t generation,
+                                    bool synchronized) {
+    if (messages.empty()) {
+        return;
     }
-    TrimSendQueueLocked();
+
+    std::unordered_set<int> synchronized_buses;
+    platform::UniqueLock<decltype(send_mutex_)> lock(send_mutex_);
+    if (generation != TrafficGeneration()) {
+        return;
+    }
+    PackMessagesIntoQueue(messages, slave_configs_.size(), send_frames_,
+                          synchronized ? &synchronized_buses : nullptr);
+    for (const int bus : synchronized_buses) {
+        ++bus_generations_[bus];
+    }
+    const auto discarded_frame_count = TrimSendQueueLocked();
+    if (discarded_frame_count != 0 && !send_queue_warnings_suppressed_) {
+        lock.unlock();
+        logger_->warn("EtherCAT Send Queue high load: discarded {} pending EC frames",
+                      discarded_frame_count);
+    }
 }
 
 bool EthercatBaseHandle::PrepareNextFrame(OutputFrame& frame) {
@@ -765,6 +805,7 @@ bool EthercatBaseHandle::PrepareNextFrame(OutputFrame& frame) {
     send_frames_.pop_front();
     return true;
 }
+
 EthercatBaseHandle::ReceiveCallback EthercatBaseHandle::CopyReceiveCallback() const {
     platform::LockGuard<decltype(callback_mutex_)> lock(callback_mutex_);
     return receive_callback_;

@@ -79,6 +79,16 @@ public:
     ~Motor();
 
     /**
+     * @brief 设置当前设备的状态缓存超时，与读取次数限制同时生效，不影响 CAN 通信超时。
+     * @param timeout 超时时间，默认 0 ms，0 表示关闭时间限制。
+     * @throws std::invalid_argument 超时时间为负数。
+     */
+    void SetStatusTimeout(std::chrono::milliseconds timeout);
+
+    /** @brief 获取当前设备的状态缓存超时，0 表示关闭时间限制。 */
+    std::chrono::milliseconds GetStatusTimeout() const;
+
+    /**
      * @brief 启用状态与控制命令文件日志
      * @param base_name 不含状态/命令标识和文件后缀的基础名称
      */
@@ -188,16 +198,16 @@ public:
     bool SetId(uint32_t new_idx, bool wait_for_ack = true);
 
     /**
-     * @brief 设置电机当前位置读数；子电机或超出 16 位的地址返回 false
+     * @brief 设置当前位置读数。普通电机沿用广播，子电机通过标准帧槽位发送 F0 40
      * @param now_pos 当前物理位置应写入的坐标值（rad）
      * @return 收到确认包返回 true，超时返回 false
      *
-     * 此命令仅支持 CAN FD 能力电机；报文可通过当前配置的 CAN/CAN FD 帧标志发送。
+     * 子电机要求 11 位物理 ID，输出轴角度由 rad 转换为度，成功后写入 Flash。
      */
     bool SetPos(double now_pos);
 
     /**
-     * @brief 重置电机的零位（参考）位置；子电机或超出 16 位的地址返回 false
+     * @brief 重置电机零位。子电机采用两字节 F0 40，地址限制同 SetPos
      * @param wait_for_ack 如果为 true，等待确认包
      * @return 成功返回 true
      */
@@ -345,13 +355,13 @@ public:
         MotorStopMode mode, float current, int feedback = FeedbackType);
 
     /**
-     * @brief 启用或禁用刹车抱闸，兼容两字节 A0/C0 状态回报（旧版固件协议 §9.1.4）
+     * @brief 控制机械抱闸，兼容两字节 A0/C0 状态回报
      * @param enabled true 抱紧（协议状态 0），false 释放（协议状态 1）
-     * @param wait_for_ack 如果为 true，等待确认包
+     * @param wait_for_ack 仅控制是否等待确认包，不改变发送内容
      * @return 等待确认时，收到无错误且状态匹配的确认包返回 true；不等待时，发送流程完成返回 true
      *
-     * 新版固件已移除电磁抱闸控制命令，此时本函数不发送任何报文并直接返回 false。
-     * 可先用 `GetProperties().fw_version` 判断固件版本，或用 `HasBrake()` 判断硬件能力。
+     * 旧版固件（fw_version == 0）发送 75 00 状态，新版发送 74 00 状态。
+     * 两版均应答 A0 或 C0 后跟状态字节。
      */
     bool Brake(bool enabled, bool wait_for_ack = true);
 
@@ -542,6 +552,7 @@ private:
     std::optional<MotorPackMsg> SendAndWait(
         const MotorPackMsg& message, std::function<bool(const MotorPackMsg&)> checker,
         std::chrono::milliseconds timeout = detail::kMotorResponseTimeout, bool control = false);
+    bool SetSubMotorPositionLocked(double radians, bool wait_for_ack);
     bool SendParameterAndWait(const MotorPackMsg& message, uint8_t parameter_id,
                               std::vector<uint8_t> expected_payload);
     void UpdateStatusDispatcher();

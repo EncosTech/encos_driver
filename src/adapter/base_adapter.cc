@@ -3,6 +3,7 @@
 
 #include "adapter/base_adapter.h"
 
+#include <algorithm>
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -100,13 +101,47 @@ std::string BaseAdapter::GetInterfaceName() const {
     return impl_->interface_name;
 }
 
+void BaseAdapter::SetPdoBusValidator(std::function<std::optional<std::size_t>(int, int)> validator,
+                                     std::chrono::microseconds period) {
+    impl_->pdo_bus_validator = std::move(validator);
+    impl_->pdo_cycle_period = period;
+}
+
+BaseAdapter::ScanOptions BaseAdapter::GetScanOptions(int slave, int bus) const {
+    ScanOptions options;
+    // 同一主站可以混接其他从站，仅对提供 8CAN 布局的从站按 PDO 周期和槽数限流。
+    if (const auto slots = ValidatePdoBus(slave, bus)) {
+        options.batch_size = std::min(options.batch_size, *slots);
+        options.has_pdo_slots = true;
+        options.interval = std::max(options.interval, impl_->pdo_cycle_period);
+    }
+    return options;
+}
+
+std::optional<std::size_t> BaseAdapter::ValidatePdoBus(int slave, int bus) const {
+    if (!impl_->pdo_bus_validator) {
+        return std::nullopt;
+    }
+    if (slave < 0 || slave > 0x7fff || bus < 0 || bus > 0xff) {
+        throw std::out_of_range("Invalid EtherCAT slave or CAN channel number");
+    }
+    const auto limit = impl_->pdo_bus_validator(slave, bus);
+    if (limit == 0) {
+        throw std::out_of_range("EtherCAT slave " + std::to_string(slave) +
+                                " has no enabled CAN channel " + std::to_string(bus));
+    }
+    return limit;
+}
+
 Bus* BaseAdapter::GetBus(int idx) {
+    ValidatePdoBus(idx >> 16, idx & 0xffff);
     return EncosDriverManager::Instance().CreateBus(this, idx);
 }
 
 Bus* BaseAdapter::GetBus(int slave_idx, int bus_idx) {
-    int idx = (slave_idx << 16) | (bus_idx & 0xFF);
-    return GetBus(idx);
+    ValidatePdoBus(slave_idx, bus_idx);
+    const int idx = static_cast<int>((static_cast<unsigned>(slave_idx) << 16) | (bus_idx & 0xff));
+    return EncosDriverManager::Instance().CreateBus(this, idx);
 }
 
 Glove* BaseAdapter::GetGlove(int slave_idx) {

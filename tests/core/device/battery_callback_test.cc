@@ -62,6 +62,28 @@ MotorMessage MakeBatteryActiveCommands(uint16_t index) {
     return message;
 }
 
+TEST_F(MotorTestFixture, BatteryStatusTimeoutAlsoAppliesToCallbacksAndRecovers) {
+    using namespace std::chrono_literals;
+    auto* battery = bus->GetBattery(0);
+    ASSERT_NE(battery, nullptr);
+    EXPECT_EQ(battery->GetStatusTimeout(), 1s);
+    battery->SetStatusTimeout(50ms);
+    adapter->InjectMessage(MakeBatteryState(0, 80));
+    adapter->InjectMessage(MakeBatteryError(0));
+    DeviceStatusTestAccess::AgeBatteryStateAndError(battery, 60ms);
+    BatteryStatus snapshot{};
+    battery->SetOnStatus([&](const BatteryStatus& status) {
+        snapshot = status;
+    });
+    adapter->InjectMessage(MakeBatteryTemp(0));
+    EXPECT_TRUE(snapshot.temp);
+    EXPECT_FALSE(snapshot.state);
+    EXPECT_TRUE(snapshot.error.comm_timeout);
+    adapter->InjectMessage(MakeBatteryError(0));
+    EXPECT_FALSE(battery->GetStatus().error.comm_timeout);
+    EXPECT_FALSE(snapshot.error.comm_timeout);
+}
+
 TEST_F(MotorTestFixture, BatteryConfiguredIdOneReceivesF6ReportsWithoutUpdatingIdZero) {
     auto* first = bus->GetBattery(0);
     auto* second = bus->GetBattery(1);

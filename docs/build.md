@@ -2,7 +2,7 @@
 
 本文档说明 EncosDriver 当前支持的构建模式，以及常用 CMake 参数的含义。
 
-需要分发跨 Linux 发行版的二进制时，使用 [Linux 可移植发布流程](portable-linux.md)：在 glibc 2.28 基线镜像中构建，通过 `ENCOS_PORTABLE_LINUX=ON` 静态链接私有依赖，再由同一份完整产物生成单包 `libencosdriver` 的 DEB、RPM 和 TGZ，均包含八种适配器插件。包管理器不声明 IGH 依赖；IGH 内核主站和 Ethernet 的 AF_XDP/BPF 运行条件仍由宿主机提供。下文的本机标准构建仍使用当前系统依赖，不保证可在更旧的发行版运行。
+需要分发跨 Linux 发行版的二进制时，使用 [Linux 可移植发布流程](portable-linux.md)：在 glibc 2.28 基线镜像中构建，通过 `ENCOS_PORTABLE_LINUX=ON` 静态链接私有依赖，再由同一份完整产物生成单包 `libencosdriver` 的 DEB、RPM 和 TGZ，均包含九种适配器插件。包管理器不声明 IGH 依赖；IGH 内核主站和 Ethernet 的 AF_XDP/BPF 运行条件仍由宿主机提供。下文的本机标准构建仍使用当前系统依赖，不保证可在更旧的发行版运行。
 
 ## 依赖
 
@@ -22,10 +22,12 @@ sudo apt-get install -y libspdlog-dev libfmt-dev
 ```
 
 
+Linux 的 `EthernetUdp` 和 `Ethernet` 均需要 `pkg-config`、`libsystemd-dev`。只使用系统 UDP 时可通过 `-DENCOS_PLUGINS_LIST=ethernetUdp` 单独构建，参见 [EthernetUdp](../plugins/adapter/ethernetUdp/README.md)。
+
 `Ethernet` 适配器额外依赖 `libxdp-dev`、`libbpf-dev`、`libelf-dev`、`pkg-config` 和支持 BPF target 的 Clang：
 
 ```bash
-sudo apt-get install -y libxdp-dev libbpf-dev libelf-dev pkg-config clang
+sudo apt-get install -y libxdp-dev libbpf-dev libelf-dev libsystemd-dev pkg-config clang
 ```
 
 缺少这些依赖时，自动扫描会跳过该插件；显式列入 `ENCOS_PLUGINS_LIST` 则会在 CMake 配置阶段报错。
@@ -326,7 +328,7 @@ Emscripten 下的规则：
 - `ENCOS_STATIC_MODE` 默认 `ON`，且不能设为 `OFF`。
 - `ENCOS_ENABLE_SPDLOG` 默认 `OFF`。
 - `ENCOS_BUILD_TESTS` 必须为 `OFF`。
-- `Can`、`Ethercat`、`EthercatIGH`、`Slcan`、`Ethernet`、`GsUsb` 都不可用。
+- `Can`、`Ethercat`、`EthercatIGH`、`Slcan`、`Ethernet`、`EthernetUdp`、`GsUsb` 都不可用。
 - `UsbSerial` 可以构建为静态插件，运行时需要支持 Web Serial 的浏览器及用户授予串口访问权限。
 - `RelayWs` 在 Emscripten 下可以作为静态插件启用；它通过浏览器 WebSocket API 或 Node 测试环境中的 Emscripten WebSocket shim 建连。`/start` HTTP 请求由 TypeScript 运行时异步完成，再传入 C++ 的 `encos_create_adapter`。
 - 构建系统会添加 Asyncify 链接选项，以支持 `emscripten_sleep`。
@@ -439,7 +441,7 @@ cmake --build build-static
 | `Fake` | 可用 | 内建测试适配器，默认隐藏 |
 | `UsbSerial` | 可用 | Overlapped I/O 串口，COM 端口枚举 |
 | `Slcan` | 可用 | 复用 `utils/serialPort` 的 Windows 后端；其单测仍为 Linux PTY 专属 |
-| `Ethernet` | 可用 | Winsock UDP 网关；配置网卡需管理员权限 |
+| `Ethernet`、`EthernetUdp` | 可用 | Winsock UDP 网关；配置网卡需管理员权限 |
 | `Ethercat` | 可用 | SOEM；运行期需要 Npcap（见下） |
 | `GsUsb` | 可用 | WinUSB gs_usb（candleLight 兼容）；默认 CAN FD，序列号作为设备标识；支持按整体/通道配置 `bitrate`/`sample_point`/`dbitrate`/`dsample_point` |
 | `Can` | 不可用 | Linux SocketCAN |

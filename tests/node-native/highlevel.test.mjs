@@ -30,6 +30,81 @@ function close(actual, expected, tolerance = 0.06) {
   assert.ok(Math.abs(actual - expected) < tolerance, `${actual} ≈ ${expected}`)
 }
 
+test('EtherCAT rejects fractional PDO and timing fields before opening an interface', async t => {
+  const runtime = await createEncosRuntime()
+  t.after(() => runtime.dispose())
+  for (const type of ['Ethercat', 'EthercatIGH']) {
+    for (const extend of [
+      { buses: { '0:7': { slots: 0.5 } } },
+      { cycle_period_us: 1000.5 },
+      { bitrate: 1000000.5 },
+      { buses: { 0: { dbitrate: 5000000.5 } } },
+    ]) {
+      assert.throws(() => runtime.createAdapter({ type, interfaceName: 'invalid-pdo-fixture', extend }), /integer/)
+    }
+  }
+})
+
+test('EtherCAT accepts integer Number and BigInt slots and rejects a disabled gateway before startup', async t => {
+  const runtime = await createEncosRuntime()
+  t.after(() => runtime.dispose())
+  const types = runtime.getAvailableAdapterTypes().filter(type => type === 'Ethercat' || type === 'EthercatIGH')
+  if (!types.length) return t.skip('No EtherCAT plugin on this platform')
+  // 第二个网关全零，解析时即失败，避免启动主站。
+  const extend = {
+    cycle_period_us: 5000,
+    buses: {
+      '0:0': { slots: 6, bitrate: 1000000, dbitrate: 5000000 },
+      '0:1': { slots: 0 },
+      '0:2': { slots: 20n },
+      ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`1:${i}`, { slots: 0 }])),
+    },
+  }
+  for (const type of types) {
+    assert.throws(() => runtime.createAdapter({ type, interfaceName: 'invalid-pdo-fixture', extend }),
+      /slave 1 requires at least one enabled CAN channel/)
+  }
+})
+
+test('EtherCAT forwards startup settings and enumerates only enabled physical buses', async t => {
+  const extend = {
+    cycle_period_us: 1000,
+    buses: {
+      '2:0': { slots: 0 }, '2:1': { slots: 0 }, '2:2': { bitrate: 1000000 }, '2:3': { slots: 0 },
+      '2:4': { slots: 0 }, '2:5': { slots: 20 }, '2:6': { slots: 0 }, '2:7': { slots: 0 },
+    },
+  }
+  const can2 = (2 << 16) | 2
+  const can5 = (2 << 16) | 5
+  let buses = [{ index: can2, handle: 43 }, { index: can5, handle: 44 }]
+  const runtime = await createEncosRuntime({
+    loadAddon: () => ({
+      createRuntime: () => ({
+        invoke(op, args) {
+          if (op === 'runtime.createAdapter') {
+            assert.deepEqual(args.extend, extend)
+            return { code: 0, value: 42 }
+          }
+          assert.equal(args.handle, 42)
+          assert.equal(op, 'adapter.getBuses')
+          return { code: 0, value: buses }
+        },
+        call(op, args) {
+          assert.equal(op, 'encos_dispose_adapter')
+          assert.deepEqual(args, [42])
+          return { code: 0 }
+        },
+        dispose() {},
+      }),
+    }),
+  })
+  t.after(() => runtime.dispose())
+  const adapter = runtime.createAdapter({ type: 'Ethercat', interfaceName: 'mock', extend })
+  assert.deepEqual([...adapter.getBuses().keys()], [can2, can5])
+  buses = []
+  assert.equal(adapter.getBuses().size, 0)
+})
+
 test('native package exports the established controls, fake helpers and Promise behavior', async t => {
   const { adapter, bus, motor } = await fixture(t)
   assert.equal(typeof checkPermissions, 'function')

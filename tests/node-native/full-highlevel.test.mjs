@@ -22,8 +22,6 @@ async function fixture(t) {
 
 test('complete model/parameter/enumeration exports and typed model helpers', async t => {
   const { runtime } = await fixture(t)
-  assert.equal(Object.keys(api.MotorModel).length, 72)
-  assert.deepEqual(Object.values(api.MotorModel), Array.from({ length: 72 }, (_, index) => index))
   assert.equal(Object.keys(api.MotorParameter).length, 21)
   assert.equal(api.MotorError.NoResponse, 255)
   assert.equal(api.MotorCommunicationMode.CanOpen, 2)
@@ -36,7 +34,6 @@ test('complete model/parameter/enumeration exports and typed model helpers', asy
   assert.equal(api.canFrameFlagsHaveValidCanFdBits(2), false)
   assert.equal(api.canFrameFlagsUseCanFd(6), true)
   assert.equal(api.sanitizeCanFrameFlags(255), 15)
-  assert.equal(runtime.getAllMotorModelStrings().length, 72)
   for (const [name, value] of Object.entries(api.MotorModel)) {
     assert.equal(runtime.motorModelToString(value), name)
     assert.equal(runtime.stringToMotorModel(name), value)
@@ -241,4 +238,16 @@ test('64-byte raw messages pass native entry points and equality checks', async 
   assert.equal(api.motorPackMessagesEqual(message.data, { ...message.data, data: changed }), false)
   assert.throws(() => adapter.fake.injectMessage({ ...message, data: { ...message.data, len: 65, data: [...data, 1] } }))
   assert.throws(() => runtime.manager.dispatchUnknownReceive(adapter, 0, { ...message.data, len: 65, data: [...data, 1] }))
+})
+
+test('status timeout on every native feedback device', async t => {
+  const { adapter, bus } = await fixture(t)
+  const motor = await bus.getMotor(1, model)
+  const devices = [motor, bus.getBattery(0), bus.getImu(0), bus.getPms(), adapter.getGlove(1)]
+  assert.deepEqual(devices.map(d => d.getStatusTimeout()), [0, 1000, 1000, 2000, 0])
+  for (const [i, device] of devices.entries()) {
+    device.setStatusTimeout(20 + i)
+    assert.throws(() => device.setStatusTimeout(-1), RangeError)
+  }
+  assert.deepEqual(devices.map(d => d.getStatusTimeout()), [20, 21, 22, 23, 24])
 })

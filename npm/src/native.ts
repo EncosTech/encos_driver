@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import type { CFunction, WasmModule } from './types.js'
+import type { Runtime } from './runtime.js'
 import type { RuntimeBackend } from './backend.js'
 import { NumericBuffer } from './backend.js'
 
@@ -18,8 +19,27 @@ export function allocU32(): NumericBuffer { return new NumericBuffer('i32', 1, f
 export function getU32(value: NumericBuffer): number { return value.get(0) >>> 0 }
 export function getI32(value: NumericBuffer): number { return value.get(0) }
 
+export function setStatusTimeout(runtime: Runtime, handle: number, timeoutMs: number): void {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fffffff) {
+    throw new RangeError('status timeout must be an integer in [0, 2147483647] ms')
+  }
+  assertOk(runtime, runtime.calls.setStatusTimeout(handle, timeoutMs), 'failed to set status timeout')
+}
+
+export function getStatusTimeout(runtime: Runtime, handle: number): number {
+  const out = allocU32()
+  try {
+    assertOk(runtime, runtime.calls.getStatusTimeout(handle, out), 'failed to get status timeout')
+    return getI32(out)
+  } finally {
+    out.release()
+  }
+}
+
 export function createRuntimeCalls(wrap: WasmModule['cwrap']): Record<string, CFunction> {
   return {
+    setStatusTimeout: wrap('encos_set_status_timeout', 'number', ['number', 'number']),
+    getStatusTimeout: wrap('encos_get_status_timeout', 'number', ['number', 'number']),
     createAdapter: wrap('encos_create_adapter', 'number', [
       'string',
       'string',

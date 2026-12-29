@@ -126,3 +126,18 @@ TEST(PluginTests, PluginWithoutMakeAdapterV2StillConstructsWithExtend) {
     ASSERT_NE(adapter, nullptr);
     EXPECT_TRUE(encos::DeleteAdapter(adapter));
 }
+
+TEST(PluginTests, DifferentPluginCannotReuseAnInterface) {
+    encos::platform::SetEnv("ENCOS_PLUGIN_PATH", fs::absolute("./plugins").string());
+    const std::string name = "conflicting-types";
+    auto* first = encos::MakeAdapter("PluginCacheTest", name);
+    EXPECT_THROW(encos::MakeAdapter("Fake", name), std::runtime_error);
+    EXPECT_THROW(encos::MakeAdapter("Fake", name, "", encos::LogLevel::Off,
+                                    nlohmann::json{{"bitrate", 250000}}),
+                 std::runtime_error);
+    EXPECT_EQ(first, encos::MakeAdapter("PluginCacheTest", name));
+    ASSERT_TRUE(encos::DeleteAdapter(first));
+    auto* second = encos::MakeAdapter("Fake", name);
+    EXPECT_THROW(encos::MakeAdapter("PluginCacheTest", name), std::runtime_error);
+    EXPECT_TRUE(encos::DeleteAdapter(second));
+}

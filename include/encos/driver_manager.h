@@ -110,10 +110,10 @@ public:
      * @param log_level 日志过滤级别
      * @param extend 适配器自定义扩展配置；字段语义由插件自行定义
      * @return 非拥有的适配器裸指针
-     * @throws std::runtime_error `extend` 不是 JSON 对象、插件缺失或插件构造失败
+     * @throws std::runtime_error 同名接口已由其他插件类型使用、`extend` 非对象、插件缺失或构造失败
      *
-     * 与四参数重载是两个独立符号，既有调用方无需重新编译。适配器身份仍只由
-     * `interface_name` 决定：命中既有实例时，`extend` 中 `buses` 的条目会经
+     * 与四参数重载是两个独立符号，既有调用方无需重新编译。同名接口只允许相同插件类型复用。
+     * 命中既有实例时，`extend` 中 `buses` 的条目会经
      * `BaseAdapter::UpdateBusExtend` 增量应用到该实例；顶层公共参数无法重新应用，
      * 会被忽略并记录诊断。返回的实例已处于更新完成后的状态。
      */
@@ -277,6 +277,11 @@ public:
     }
 
 private:
+    /** @brief 在工厂调用和增量更新前按接口名检查插件类型。 */
+    ENCOS_BASE_API BaseAdapter* CreateTypedAdapter(const std::string& type,
+                                                   const std::string& interface_name,
+                                                   const std::string& extend_json,
+                                                   AdapterFactory factory);
     /** @brief 析构与测试复位时删除全部托管对象 */
     ENCOS_BASE_API void DestroyAllManagedObjects();
     /** @brief 仅供整手销毁路径级联释放手套内部总线 */

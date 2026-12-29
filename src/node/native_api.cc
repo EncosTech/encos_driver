@@ -35,6 +35,33 @@ Json MotorMap(wasm::RuntimeStore& store, std::uint32_t bus,
         out.push_back({{"index", index}, {"handle", Require(store.AdoptMotor(bus, motor))}});
     return out;
 }
+
+// Node-API 将 Number 读为 double。仅恢复 EtherCAT 创建参数中有整数语义的字段，
+// 保留采样点等浮点字段，槽数、周期和时序的合法性仍由插件校验。
+Json AdapterExtendFromJs(const Json& args) {
+    auto extend = args.value("extend", Json::object());
+    const auto& type = args.at("type");
+    if (type != "Ethercat" && type != "EthercatIGH") {
+        return extend;
+    }
+    const auto convert = [](Json& scope, const char* key) {
+        auto value = scope.find(key);
+        if (value != scope.end() && value->is_number_float()) {
+            *value = CheckedInteger<std::int64_t>(*value);
+        }
+    };
+    convert(extend, "cycle_period_us");
+    convert(extend, "bitrate");
+    convert(extend, "dbitrate");
+    if (extend.contains("buses")) {
+        for (auto& bus : extend.at("buses")) {
+            convert(bus, "slots");
+            convert(bus, "bitrate");
+            convert(bus, "dbitrate");
+        }
+    }
+    return extend;
+}
 }  // namespace
 Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& a) {
     static const std::unordered_map<std::string, std::string> manager_aliases = {
@@ -61,6 +88,9 @@ Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& 
         return encos_get_version();
     if (op == "runtime.getAvailableAdapterTypes")
         return GetAvailableAdapterTypes();
+    if (op == "runtime.getAvailableDeviceTypes")
+        return a.value("requireControl", false) ? GetControllableDeviceTypes()
+                                                : GetAvailableDeviceTypes();
     if (op == "runtime.getAvailableInterface")
         return GetAvailableInterface(a.at("type").get<std::string>());
     if (op == "runtime.clearLogger") {
@@ -71,7 +101,7 @@ Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& 
         return Require(store.CreateAdapter(
             a.at("type"), a.at("interfaceName"), a.value("loggerName", std::string{}),
             LogLevelFromInt(CheckedInteger<int>(a.value("logLevel", Json(2)))),
-            a.value("extend", Json::object())));
+            AdapterExtendFromJs(a)));
     if (op == "manager.makeReceiveUniqueId")
         return EncosDriverManager::MakeReceiveUniqueId(
             CheckedInteger<int>(a.at("busIndex")), CheckedInteger<std::uint32_t>(a.at("canId")));
@@ -92,6 +122,11 @@ Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& 
         return Dispose(store.DisposePms(h));
     if (op == "dexHand.dispose")
         return Dispose(store.DisposeDexHand(h));
+    if (op == "device.dispose")
+        return Dispose(store.DisposeDevice(h));
+    if (op == "device.invoke")
+        return InvokeDeviceControl(Require(store.ResolveDevice(h)), a.at("operation"),
+                                   a.value("parameters", Json::object()));
     if (op == "glove.dispose")
         return Dispose(store.DisposeGlove(h));
     if (op == "adapter.dispose")
@@ -235,6 +270,9 @@ Json InvokeNative(wasm::RuntimeStore& store, const std::string& op, const Json& 
         if (op == "bus.getDexHand")
             return Require(
                 store.AdoptDexHand(h, bus->GetDexHand(CheckedInteger<int>(a.at("baseId")))));
+        if (op == "bus.getDevice")
+            return Require(store.AdoptDevice(
+                h, bus->GetDevice(a.at("type"), a.value("config", Json::object()))));
         if (op == "bus.startImu")
             return bus->StartImu();
         if (op == "bus.stopImu")

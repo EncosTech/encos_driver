@@ -10,16 +10,29 @@
 #include "device/glove/glove_calibrator.h"
 #include "device/glove/glove_encoder.h"
 #include "device/glove/glove_impl.h"
+#include "device/status_timeout.h"
 #include "encos/driver_manager.h"
 
 namespace encos {
+void Glove::Impl::ExpireStatusLocked(std::chrono::steady_clock::time_point now) {
+    if (state_timeout.count() == 0) {
+        return;
+    }
+    for (std::size_t i = 0; i < kEncoderCount; ++i) {
+        if (detail::StatusExpired(now, last_updates[i], state_timeout)) {
+            status_[i / kEncodersPerFinger][i % kEncodersPerFinger].reset();
+        }
+    }
+}
+
 GloveStatus Glove::Impl::GetStatus() {
-    platform::LockGuard<platform::Mutex> lock(status_mutex_);
+    platform::LockGuard<platform::Mutex> lock(status_mutex);
+    ExpireStatusLocked(std::chrono::steady_clock::now());
     return status_;
 }
 
 void Glove::Impl::SetOnStatus(std::function<void(const GloveStatus&)> callback) {
-    platform::LockGuard<platform::Mutex> lock(status_mutex_);
+    platform::LockGuard<platform::Mutex> lock(status_mutex);
     on_status_ = std::move(callback);
 }
 
@@ -27,16 +40,19 @@ void Glove::Impl::OnEncoderUpdate(std::size_t encoder_idx, GloveEncoderStatus en
     GloveStatus snapshot;
     std::function<void(const GloveStatus&)> callback;
     {
-        platform::LockGuard<platform::Mutex> lock(status_mutex_);
+        platform::LockGuard<platform::Mutex> lock(status_mutex);
         if (encoder_idx >= kEncoderCount) {
             return;
         }
         status_[encoder_idx / kEncodersPerFinger][encoder_idx % kEncodersPerFinger] =
             encoder_status;
+        const auto now = std::chrono::steady_clock::now();
+        last_updates[encoder_idx] = now;
         updated_in_cycle_[encoder_idx] = true;
         if (std::all_of(updated_in_cycle_.begin(), updated_in_cycle_.end(), [](bool updated) {
                 return updated;
             })) {
+            ExpireStatusLocked(now);
             snapshot = status_;
             callback = on_status_;
             updated_in_cycle_.fill(false);
@@ -76,6 +92,24 @@ GloveStatus Glove::GetStatus() {
         return {};
     }
     return impl_->GetStatus();
+}
+
+void Glove::SetStatusTimeout(std::chrono::milliseconds timeout) {
+    auto operation = EncosDriverManager::Instance().TryAcquireGloveOperation(this);
+    if (!operation) {
+        throw std::runtime_error("Glove is being destroyed or is no longer available");
+    }
+    detail::ConfigureStatusTimeout(*impl_, timeout);
+}
+
+std::chrono::milliseconds Glove::GetStatusTimeout() const {
+    auto operation =
+        EncosDriverManager::Instance().TryAcquireGloveOperation(const_cast<Glove*>(this));
+    if (!operation) {
+        throw std::runtime_error("Glove is being destroyed or is no longer available");
+    }
+    platform::LockGuard<platform::Mutex> lock(impl_->status_mutex);
+    return impl_->state_timeout;
 }
 
 void Glove::SetOnStatus(std::function<void(const GloveStatus&)> callback) {

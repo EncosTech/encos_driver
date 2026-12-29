@@ -21,12 +21,8 @@ constexpr auto kStartupReadyTimeout = std::chrono::seconds(2);
 
 std::unordered_map<int, Bus*> EthercatAdapter::GetBuses() {
     std::unordered_map<int, Bus*> buses;
-    for (int slave_idx = 0; slave_idx < static_cast<int>(bus_sizes_.size()); ++slave_idx) {
-        int bus_size = bus_sizes_[slave_idx];
-        for (int bus_idx = 0; bus_idx < bus_size; ++bus_idx) {
-            auto bus = GetBus(slave_idx, bus_idx);
-            buses[bus->GetBusIndex()] = bus;
-        }
+    for (const int index : ec_master_->GetBusIndices()) {
+        buses.emplace(index, GetBus(index));
     }
     return buses;
 }
@@ -41,6 +37,7 @@ bool EthercatAdapter::UpdateBusExtend(const std::string& extend_json) {
     }
     const auto extend = AdapterExtend::Parse(extend_json);
     ethercat::RejectCyclePeriodUpdate(extend);
+    ethercat::RejectPdoUpdate(extend);
     adapter_update::WarnIgnoredCommonFields(extend, Logger());
     return ec_master_->ReconfigureBuses(extend);
 }
@@ -70,15 +67,20 @@ EthercatAdapter::EthercatAdapter(const std::string& interface_name, const std::s
     ec_master_->SetReceiveCallback([this](const MotorMessages& messages) {
         this->OnMessage(messages);
     });
-    bus_sizes_ = ec_master_->GetBusSizes();
+    SetPdoBusValidator(
+        [this](int slave, int bus) {
+            return ec_master_->GatewayScanLimit(slave, bus);
+        },
+        ec_master_->CyclePeriod());
 
     running_.store(true);
 
     try {
         adapter_worker::Start(
             loop_thread_,
-            [] {
+            [this] {
                 utils::RequireCurrentThreadPriority(50);
+                ec_master_->StartOperational();
             },
             [this] {
                 Loop();

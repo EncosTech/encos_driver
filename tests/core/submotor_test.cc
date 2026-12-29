@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Encos
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <gtest/gtest.h>
+#include <limits>
 
 #include "base_adapter_test_access.h"
 #include "bus/bus.h"
@@ -137,6 +140,91 @@ TEST_F(SubMotorSendTest, ExplicitAndPackedCreationShareDeviceAndOrdinaryMessages
     EXPECT_EQ(result.len, original.len);
     EXPECT_EQ(result.frame_flags, original.frame_flags);
     EXPECT_EQ(std::memcmp(result.data, original.data, 64), 0);
+}
+
+MotorMessage ZeroReply(CanId id, unsigned sub, uint8_t status) {
+    MotorMessage reply{};
+    reply.data.id = id;
+    reply.data.frame_flags = kCanFrameFlagFdMask;
+    reply.data.len = 64;
+    const uint8_t payload[] = {8, 0xF1, status, 0x12, 0x34, 0x56, 0xAB, 0xCD, 0xEF};
+    std::copy_n(payload, sizeof(payload), reply.data.data + (sub - 1) * 9);
+    return reply;
+}
+
+TEST_F(SubMotorSendTest, ZeroUsesOnlyTheSelectedSlotAndLittleEndianDegrees) {
+    bus->SetSyncMode(true);
+    for (unsigned sub = 1; sub <= 7; ++sub) {
+        SCOPED_TRACE(sub);
+        auto* motor = bus->GetMotor(101U, sub, MotorModel::EC_DEXTEROUS_HAND);
+        adapter->ClearSentMessages();
+        const double radians = sub == 1 ? 0.0 : (sub % 2 == 0 ? 1 : -1) * std::acos(-1.0) / 6;
+        auto result = std::async(std::launch::async, [=] {
+            return motor->SetPos(radians);
+        });
+        ASSERT_TRUE(adapter->WaitForSentCount(1));
+        const auto sent = adapter->GetSentMessages();
+        ASSERT_EQ(sent.size(), 1U);
+        const auto& frame = sent[0].data;
+        EXPECT_EQ(frame.id, 101U);
+        EXPECT_EQ(frame.len, sub == 7 ? 63 : 54);
+        EXPECT_EQ(frame.frame_flags, kCanFrameFlagFdMask);
+        uint8_t expected[64]{};
+        auto* slot = expected + (sub - 1) * 9;
+        slot[0] = sub == 1 ? 2 : 6;
+        slot[1] = 0xF0;
+        slot[2] = 0x40;
+        if (sub != 1) {
+            slot[5] = 0xF0;
+            slot[6] = sub % 2 == 0 ? 0x41 : 0xC1;
+        }
+        EXPECT_EQ(std::memcmp(frame.data, expected, sizeof(expected)), 0);
+        adapter->SimulateOnMessage({ZeroReply(101, sub, 0x60)});
+        EXPECT_TRUE(result.get());
+    }
+}
+
+TEST_F(SubMotorSendTest, ResetZeroWaitsForMatchingAckAndHandlesFailureAndTimeout) {
+    auto* motor = bus->GetMotor(101U, 4U, MotorModel::EC_DEXTEROUS_HAND);
+    adapter->ClearSentMessages();
+    auto result = std::async(std::launch::async, [=] {
+        return motor->ResetZeroPos(true);
+    });
+    ASSERT_TRUE(adapter->WaitForSentCount(1));
+    const auto frame = adapter->GetSentMessages()[0].data;
+    EXPECT_EQ(frame.data[27], 2);
+    EXPECT_EQ(frame.data[28], 0xF0);
+    EXPECT_EQ(frame.data[29], 0x40);
+    auto short_ack = ZeroReply(101, 4, 0x60);
+    short_ack.data.data[27] = 2;
+    auto extended = ZeroReply(101, 4, 0x60);
+    extended.data.frame_flags |= kCanFrameFlagEff;
+    adapter->SimulateOnMessage({ZeroReply(102, 4, 0x60), ZeroReply(101, 3, 0x60), short_ack,
+                                extended, ZeroReply(101, 4, 0x61), ZeroReply(101, 4, 0x40)});
+    EXPECT_EQ(result.wait_for(std::chrono::milliseconds(100)), std::future_status::ready);
+    EXPECT_FALSE(result.get());
+    auto success = std::async(std::launch::async, [=] {
+        return motor->ResetZeroPos(true);
+    });
+    ASSERT_TRUE(adapter->WaitForSentCount(2));
+    adapter->SimulateOnMessage({ZeroReply(101, 4, 0x60)});
+    EXPECT_TRUE(success.get());
+    EXPECT_TRUE(motor->ResetZeroPos(false));
+    EXPECT_FALSE(motor->SetPos(1.0));
+    EXPECT_EQ(adapter->GetSentMessages().size(), 4U);
+}
+
+TEST_F(SubMotorSendTest, SubMotorZeroRejectsExtendedFramesAndInvalidAnglesWithoutWriting) {
+    auto* extended = bus->GetMotor(0x800U, 2U, MotorModel::EC_DEXTEROUS_HAND);
+    auto* motor = bus->GetMotor(101U, 2U, MotorModel::EC_DEXTEROUS_HAND);
+    adapter->ClearSentMessages();
+    EXPECT_FALSE(extended->ResetZeroPos(false));
+    EXPECT_FALSE(extended->SetPos(0.0));
+    EXPECT_THROW(motor->SetPos(std::numeric_limits<double>::quiet_NaN()), std::out_of_range);
+    EXPECT_THROW(motor->SetPos(std::numeric_limits<double>::max()), std::out_of_range);
+    motor->EnableCanEff();
+    EXPECT_FALSE(motor->ResetZeroPos(false));
+    EXPECT_TRUE(adapter->GetSentMessages().empty());
 }
 
 TEST_F(SubMotorSendTest, ParameterQueryBypassesSyncAndReceivesItsOwnPaddedSlot) {

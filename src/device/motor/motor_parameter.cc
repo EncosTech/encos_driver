@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "bus/bus_impl.h"
+#include "device/motor/can_address.h"
 #include "device/motor/math_utils.h"
 #include "device/motor/motor.h"
 #include "device/motor/motor_impl.h"
@@ -189,14 +191,56 @@ bool Motor::SetId(uint32_t new_idx, bool wait_for_ack) {
     }
     return true;
 }
+
+bool Motor::SetSubMotorPositionLocked(double radians, bool wait_for_ack) {
+    const auto id = impl_->idx.load(std::memory_order_relaxed);
+    const auto flags = impl_->frame_flags.load(std::memory_order_relaxed);
+    if (PhysicalCanId(id) > 0x7FFU || CanFrameFlagsUseExtendedId(flags) ||
+        CanFrameFlagsUseRtr(flags)) {
+        return false;
+    }
+
+    MotorPackMsg request{};
+    request.id = id;
+    request.len = 2;
+    request.data[0] = 0xF0;
+    request.data[1] = 0x40;
+    if (radians != 0.0) {
+        const double degrees = radians * (180.0 / M_PI);
+        if (!std::isfinite(degrees) || std::abs(degrees) > std::numeric_limits<float>::max()) {
+            throw std::out_of_range("Sub-motor position must fit a finite float32 in degrees");
+        }
+        const auto bits = FloatBits(static_cast<float>(degrees));
+        request.len = 6;
+        for (unsigned i = 0; i < 4; ++i) {
+            request.data[2 + i] = static_cast<uint8_t>(bits >> (8 * i));
+        }
+    }
+    if (!wait_for_ack) {
+        SendMessageLocked(request);
+        return true;
+    }
+    // 写入 Flash 的命令只发一次。失败应答也应立即结束等待。
+    const auto reply = SendAndWait(request, [id](const MotorPackMsg& packet) {
+        return packet.id == id && packet.len == 8 && packet.frame_flags == kCanFrameFlagFdMask &&
+               packet.data[0] == 0xF1 && (packet.data[1] == 0x60 || packet.data[1] == 0x40);
+    });
+    return reply && reply->data[1] == 0x60;
+}
+
 bool Motor::SetPos(double now_pos) {
     auto operation = EncosDriverManager::Instance().AcquireDeviceOperation(this);
     platform::LockGuard<platform::RecursiveMutex> lock(impl_->motor_mutex);
     if (!impl_->bus)
         throw std::runtime_error("Bus not initialized");
 
+    if (CanSubId(impl_->idx.load(std::memory_order_relaxed)) != 0) {
+        return SetSubMotorPositionLocked(now_pos, true);
+    }
+
     const double centidegrees = now_pos * 180.0 / M_PI * 100.0;
-    if (centidegrees < static_cast<double>(std::numeric_limits<int16_t>::min()) ||
+    if (!std::isfinite(centidegrees) ||
+        centidegrees < static_cast<double>(std::numeric_limits<int16_t>::min()) ||
         centidegrees > static_cast<double>(std::numeric_limits<int16_t>::max())) {
         throw std::out_of_range("SetPos position exceeds int16 centidegree range");
     }
@@ -230,6 +274,9 @@ bool Motor::ResetZeroPos(bool wait_for_ack) {
     if (!impl_->bus)
         throw std::runtime_error("Bus not initialized");
 
+    if (CanSubId(impl_->idx.load(std::memory_order_relaxed)) != 0) {
+        return SetSubMotorPositionLocked(0.0, wait_for_ack);
+    }
     if (impl_->idx.load(std::memory_order_relaxed) > 0xFFFFU) {
         return false;
     }

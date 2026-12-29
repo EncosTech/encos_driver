@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 cmake_minimum_required(VERSION 3.18)
-project(encos_driver VERSION 4.4.1)
+project(encos_driver VERSION 4.5.2)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GNUInstallDirs)
@@ -684,6 +684,7 @@ if(ENCOS_ENABLE_INSTALL)
         docs/arch.md
         docs/logging.md
         docs/changes.md
+        docs/encoder_protocol.md
         docs/plugin.md
         DESTINATION share/doc/libencosdriver
     )
@@ -770,7 +771,7 @@ if(ENCOS_ENABLE_INSTALL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         string(APPEND _encos_debian_depends ", libspdlog-dev, libfmt-dev")
     endif()
     string(APPEND _encos_debian_depends ", libstdc++6, libc6")
-    if(TARGET EthernetPlugin)
+    if(TARGET EthernetPlugin OR TARGET EthernetUdpPlugin)
         string(APPEND _encos_debian_depends ", libsystemd0, polkitd")
     endif()
     set(CPACK_DEBIAN_PACKAGE_DEPENDS "${_encos_debian_depends}")

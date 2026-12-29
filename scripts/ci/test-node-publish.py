@@ -10,7 +10,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import subprocess
 
 spec = importlib.util.spec_from_file_location('node_publish', Path(__file__).resolve().parents[1] / 'node/publish.py')
@@ -148,6 +148,7 @@ class PublicationTests(unittest.TestCase):
     def test_publication_order(self):
         with patch('sys.argv', ['publish.py', str(self.root), '--publish']), \
                 patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish.GiteaPackages, 'get_json', return_value=None), \
                 patch.object(publish.subprocess, 'run') as run:
             publish.main()
         self.assertEqual([Path(call.args[0][2]).parent.name for call in run.call_args_list],
@@ -164,11 +165,105 @@ class PublicationTests(unittest.TestCase):
     def test_platform_failure_prevents_selector_publication(self):
         with patch('sys.argv', ['publish.py', str(self.root), '--publish']), \
                 patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish.GiteaPackages, 'get_json', return_value=None), \
                 patch.object(publish.subprocess, 'run', side_effect=[None, subprocess.CalledProcessError(1, 'npm')]) as run:
             with self.assertRaises(subprocess.CalledProcessError):
                 publish.main()
         self.assertEqual([Path(call.args[0][2]).parent.name for call in run.call_args_list],
                          list(publish.PLATFORMS)[:2])
+
+    @staticmethod
+    def npm_metadata(name, *, versioned_route=True, latest='1.2.3'):
+        archive = 'encos-driver-1.2.3.tgz'
+        tar_dir = '1.2.3/' if versioned_route else ''
+        return {'versions': {'1.2.3': {'dist': {'tarball': f'{publish.REGISTRY}{name}/-/{tar_dir}{archive}'}},
+                             '1.2.4': {}},
+                'dist-tags': {'latest': latest}}
+
+    def test_existing_npm_versions_are_removed_before_each_upload(self):
+        platform = self.npm_metadata('%40encos%2Fencos-driver-native-linux-x64-gnu')
+        selector = self.npm_metadata('@encos/encos-driver-native', versioned_route=False)
+        other_version = {'versions': {'1.2.4': {}}}
+        with patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish, 'GiteaPackages') as registry_class, \
+                patch.object(publish.subprocess, 'run') as run:
+            registry = registry_class.return_value
+            registry.get_json.side_effect = [platform, other_version, None, selector]
+            actions = Mock()
+            actions.attach_mock(registry.delete, 'delete')
+            actions.attach_mock(run, 'run')
+            publish.publish_archives(publish.candidates(self.root))
+        self.assertEqual(registry.get_json.call_args_list[0].args, (
+            '/api/packages/packages/npm/@encos%2Fencos-driver-native-linux-x64-gnu',
+        ))
+        self.assertEqual([call[0] for call in actions.mock_calls], ['delete', 'run', 'run', 'run', 'delete', 'run'])
+        self.assertEqual([call.args[0] for call in registry.delete.call_args_list], [
+            '/api/packages/packages/npm/%40encos%2Fencos-driver-native-linux-x64-gnu/-/1.2.3/encos-driver-1.2.3.tgz/-rev/encos-ci',
+            '/api/packages/packages/npm/@encos/encos-driver-native/-/encos-driver-1.2.3.tgz/-rev/encos-ci',
+        ])
+
+    def test_replacing_older_version_preserves_latest_tag(self):
+        archive = self.wasm_archive()
+        metadata = self.npm_metadata('@encos/encos-driver', latest='1.2.4')
+        with patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish.GiteaPackages, 'get_json', return_value=metadata), \
+                patch.object(publish.GiteaPackages, 'delete'), \
+                patch.object(publish.subprocess, 'run') as run:
+            publish.publish_archives([archive])
+        upload, remove_tag = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(upload[upload.index('--tag') + 1], 'encos-republish-1.2.3')
+        self.assertEqual(remove_tag[1:5], ['dist-tag', 'rm', '@encos/encos-driver', 'encos-republish-1.2.3'])
+
+    def test_retry_keeps_latest_after_failed_historical_upload_or_tag_cleanup(self):
+        name, version = '@encos/encos-driver', '1.2.3'
+        temporary = 'encos-republish-1.2.3'
+        for tags, replacing in (({'latest': '1.2.4'}, False),
+                                ({'latest': '1.2.4', temporary: version}, True)):
+            with self.subTest(tags=tags, replacing=replacing):
+                self.assertEqual(publish.npm_publish_tags(name, version, tags, replacing), (temporary, [], True))
+
+    def test_npm_lookup_error_prevents_any_change(self):
+        with patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish.GiteaPackages, 'get_json',
+                             side_effect=[None, ValueError('HTTP 403')]), \
+                patch.object(publish.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'HTTP 403'):
+                publish.publish_archives(publish.candidates(self.root))
+        run.assert_not_called()
+
+    def wasm_archive(self, *, package_name='@encos/encos-driver', include_wasm=True):
+        archive = self.root / 'encos-encos-driver-1.2.3.tgz'
+        entries = {'package/package.json': json.dumps({'name': package_name, 'version': '1.2.3'}).encode(),
+                   'package/dist/index.js': b'fixture'}
+        if include_wasm:
+            entries['package/dist/encosdriver_wasm.wasm'] = b'fixture'
+        with tarfile.open(archive, 'w:gz') as source:
+            for path, content in entries.items():
+                member = tarfile.TarInfo(path)
+                member.size = len(content)
+                source.addfile(member, io.BytesIO(content))
+        return archive
+
+    def test_wasm_dispatch_reuses_exact_version_replacement(self):
+        archive = self.wasm_archive()
+        metadata = self.npm_metadata('@encos/encos-driver')
+        with patch('sys.argv', ['publish.py', str(self.root), '--wasm', '--publish']), \
+                patch.dict(publish.os.environ, {'USER_PASSWORD': 'fixture'}), \
+                patch.object(publish.GiteaPackages, 'get_json', return_value=metadata) as get_json, \
+                patch.object(publish.GiteaPackages, 'delete') as delete, \
+                patch.object(publish.subprocess, 'run') as run:
+            publish.main()
+        get_json.assert_called_once_with('/api/packages/packages/npm/@encos%2Fencos-driver')
+        self.assertIn('/@encos/encos-driver/-/1.2.3/', delete.call_args.args[0])
+        self.assertEqual(run.call_args.args[0][1:3], ['publish', str(archive)])
+
+    def test_wasm_requires_its_package_name_and_payload(self):
+        for params, message in (({'package_name': '@encos/wrong'}, 'WASM package identity'),
+                                ({'include_wasm': False}, 'Missing package entry')):
+            with self.subTest(params=params):
+                self.wasm_archive(**params)
+                with self.assertRaisesRegex(ValueError, message):
+                    publish.wasm_candidates(self.root)
 
     def test_version_mismatch(self):
         self.candidate('win32-x64', '1.2.4')

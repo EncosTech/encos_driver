@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -46,6 +47,7 @@ public:
     /**
      * @brief 获取（或创建）指定适配器索引的 `Bus` 实例
      * @param idx 对应的总线索引
+     * @throws std::out_of_range 所选 8CAN 网关通道已关闭或不在物理通道范围内
      * @return 非拥有的 `Bus` 裸指针
      */
     Bus* GetBus(int idx = 0);
@@ -54,6 +56,7 @@ public:
      * @brief 获取（或创建）指定从站和总线索引的 `Bus` 实例
      * @param slave_idx 网络中的从站索引
      * @param bus_idx 从站上的总线索引
+     * @throws std::out_of_range 所选 8CAN 网关通道已关闭或不在物理通道范围内
      * @return 非拥有的 `Bus` 裸指针
      */
     Bus* GetBus(int slave_idx, int bus_idx);
@@ -202,6 +205,10 @@ public:
     void SetOnStatus(int bus_idx, int motor_idx, std::function<void(const MotorStatus&)> callback);
 
 protected:
+    /** @brief 注册通道检查回调。返回扫描批量上限，0 表示禁用，空值沿用普通总线策略。 */
+    void SetPdoBusValidator(std::function<std::optional<std::size_t>(int, int)> validator,
+                            std::chrono::microseconds period);
+
     /** @brief 由采样适配器在启动收发线程前启用回调入口。 */
     void EnablePinSampleCallbacks();
     /** @brief 将完整采样交给当前订阅，用户回调在接收线程以外执行。 */
@@ -266,6 +273,18 @@ protected:
     std::unordered_map<int, Bus*> GetKnownBusesSnapshot();
 
 private:
+    struct ScanOptions {
+        std::size_t batch_size{3};
+        std::chrono::microseconds interval{1000};
+        bool has_pdo_slots{false};
+
+        std::uint16_t FirstId() const {
+            return has_pdo_slots ? 1 : 0;
+        }
+    };
+
+    std::optional<std::size_t> ValidatePdoBus(int slave, int bus) const;
+    ScanOptions GetScanOptions(int slave, int bus) const;
     std::function<void(const MotorPackMsg&)> MakeDeviceWriter(Bus* bus, bool immediate = false);
     void InitializeBusSyncMode(Bus* bus, std::function<void()> publish);
     void SubmitDeviceMessage(Bus* bus, void* channel, const MotorMessage& message, bool immediate);
